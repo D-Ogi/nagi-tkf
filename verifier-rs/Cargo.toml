@@ -1,0 +1,7 @@
+[package]
+name = "nagi-tkf-verifier"
+version = "1.0.0-rc.1"
+edition = "2021"
+description = "Clean-room, zero-dependency, fail-closed NAGI-TKF v1-rc1 binary and epistemic proof verifier"
+
+[dependencies]

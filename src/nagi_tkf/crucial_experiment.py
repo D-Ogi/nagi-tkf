@@ -130,6 +130,12 @@ def run_full_epistemic_suite(
     # ---- Milestone 4 ----
     m4 = de.run_milestone4_algebra_extension(frozen_pkg)
 
+    # ---- Proof Repair & Exact Combinatorial Minimality (FINITE_HITTING_SET_CERT) ----
+    repair = de.run_proof_repair_minimality_case()
+
+    # ---- Theorem A3 Algebraic Core Verification + Honest Analytic Obligation ----
+    a3_ver = de.run_a3_axioms_verification_case()
+
     # ---- Assemble Unified Self-Verifying NAGI-TKF v1-rc1 Compendium ----
     all_records = _merge_unique_records(
         [
@@ -139,6 +145,8 @@ def run_full_epistemic_suite(
             m3["concept_records"],
             certified_opt_records,
             m4["records"],
+            repair["records"],
+            a3_ver["records"],
         ]
     )
     unified_bytes = core.with_epistemic_payload(base_doc, all_records, edge_roles=edge_roles)
@@ -194,6 +202,20 @@ def run_full_epistemic_suite(
             "inexpressibility_proofs": m4["inexpressibility_proofs"],
             "new_algebra_extensions": m4["new_algebra_extensions"],
             "newly_solvable_tasks": m4["newly_solvable_tasks"],
+        },
+        "proof_repair_minimality": {
+            "verified": repair["verified"],
+            "kb_sha256": repair["kb_sha256"],
+            "m4_exact_min": repair["m4_exact_min"],
+            "m4_refutation_nodes": repair["m4_refutation_nodes"],
+            "m6_design_size": repair["m6_design_size"],
+            "m6_minimal_clauses": repair["m6_minimal_clauses"],
+        },
+        "a3_axioms_verification": {
+            "verified": a3_ver["verified"],
+            "kb_sha256": a3_ver["kb_sha256"],
+            "verified_lemmas": a3_ver["verified_lemmas"],
+            "open_obligations": a3_ver["open_obligations"],
         },
         "binary_artifact": {
             "total_bytes": len(unified_bytes),

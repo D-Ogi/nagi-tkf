@@ -99,6 +99,118 @@ class TestTensorTradeoffs(unittest.TestCase):
         obs4 = tt.verify_pairwise_reflection_obstruction(4, [(0, 1), (1, 2), (1, 3), (2, 3)])
         self.assertTrue(obs4["verified"])
 
+    def test_weighted_w_vertex_snf_and_width_minimax_cert(self) -> None:
+        # Weighted W_n distinct-point vertex SNF companion to Theorem S
+        w5 = tt.verify_weighted_w_vertex_snf([2, 8, 12, 24, 16])
+        self.assertTrue(w5["all_vertices_identical_v2_snf"])
+        self.assertEqual(w5["expected_v2_pair"], [1, 2])
+        self.assertEqual(w5["vertices_checked"], 8)
+
+        # Compact zero-solver exact-hull width minimax certificates for m=2, 3, 4
+        c2 = {"schema": "ntkf-width-proof-1", "m": 2, "rows": [3], "proof": [18]}
+        c3 = {"schema": "ntkf-width-proof-1", "m": 3, "rows": [3, 5, 6], "proof": [132, 140]}
+        c4 = {
+            "schema": "ntkf-width-proof-1",
+            "m": 4,
+            "rows": [3, 12, 5, 11, 14],
+            "proof": [
+                260, 264, 516, 516, 516, 524, 532, 264, 520, 264, 268, 516, 516,
+                268, 524, 532, 264, 516, 520, 520, 524, 524, 536, 516, 516, 1034,
+                1048, 516, 524, 536, 1034, 524, 540, 540, 268, 540, 262,
+            ],
+        }
+        for cert, exp_min, exp_pat in ((c2, 1, 8), (c3, 3, 72), (c4, 5, 464)):
+            res = tt.verify_width_minimax_cert(cert, verify_min_tree=True)
+            self.assertTrue(res["verified"])
+            self.assertEqual(res["minimum_widths"], exp_min)
+            self.assertEqual(res["patterns_checked"], exp_pat)
+
+        # m=6 2-(6,3,2) 10-triple design upper bound (0 isolated pairs, all 14,168 4-color patterns)
+        c6 = {
+            "schema": "ntkf-width-proof-1",
+            "m": 6,
+            "rows": [7, 11, 21, 26, 28, 38, 41, 44, 49, 50],
+            "proof": [],
+        }
+        res6 = tt.verify_width_minimax_cert(c6, verify_min_tree=False)
+        self.assertTrue(res6["verified"])
+        self.assertEqual(res6["widths_count"], 10)
+        self.assertEqual(res6["pair_isolated_count"], 0)
+        self.assertEqual(res6["patterns_checked"], 14168)
+
+        # Hostile width-minimax tampering: truncated, trailing, corrupted node, oversized proof, missing color, extra key
+        for bad_cert in (
+            {"schema": "ntkf-width-proof-1", "m": 4, "rows": [3, 12, 5, 11, 14], "proof": c4["proof"][:-1]},
+            {"schema": "ntkf-width-proof-1", "m": 4, "rows": [3, 12, 5, 11, 14], "proof": c4["proof"] + [260]},
+            {"schema": "ntkf-width-proof-1", "m": 4, "rows": [3, 12, 5, 11, 14], "proof": [261] + c4["proof"][1:]},
+            {"schema": "ntkf-width-proof-1", "m": 4, "rows": [3, 12, 5, 11], "proof": c4["proof"]},
+            {"schema": "ntkf-width-proof-1", "m": 2, "rows": [3], "proof": [18], "extra": 1},
+            {"schema": "ntkf-width-proof-1", "m": 2, "rows": [3], "proof": [0] * (tt.MAX_WIDTH_PROOF_NODES + 1)},
+        ):
+            with self.assertRaises(alg.AlgebraSecurityError):
+                tt.verify_width_minimax_cert(bad_cert, verify_min_tree=True)
+
+        # Hostile weighted W_n inputs
+        for bad_w in ([1, 2], [0, 1, 2], [True, 2, 4], [1.5, 2, 4]):
+            with self.assertRaises(alg.AlgebraSecurityError):
+                tt.verify_weighted_w_vertex_snf(bad_w)
+
+    def test_a3_axioms_algebraic_core_and_hostile_rejections(self) -> None:
+        suite = tt.verify_a3_axioms_suite()
+        self.assertTrue(suite["all_algebraic_a3_checks_verified"])
+        self.assertEqual(len(suite["car_exterior_identities"]), 3)
+        self.assertEqual(len(suite["matrix_adelic_height_proofs"]), 3)
+        self.assertTrue(suite["padic_restriction_monotonicity"]["monotonicity_holds"])
+        self.assertTrue(suite["crofton_support_convexity"]["support_subadditivity_holds"])
+        self.assertGreater(suite["crofton_support_convexity"]["strict_gap_directions"], 0)
+
+        # Verify prime-by-prime rank drop on diag(1, 8) at p = 2: rank_drop = 1 <= ord_2(8) = 3
+        m_diag = suite["matrix_adelic_height_proofs"][0]
+        self.assertEqual(m_diag["prime_rank_drop_checks"], [{"prime": 2, "rank_mod_p": 1, "rank_drop": 1, "snf_ord_p_sum": 3}])
+
+        # Hostile: non-p-integral restriction map (1/2 at p=2) MUST be rejected!
+        from nagi_tkf import tensor_geometry as tg
+
+        t_id = tg.ExactTensor.from_sparse((2, 2, 2), [((0, 0, 0), 1), ((1, 1, 1), 1)], name="I2")
+        bad_maps = [
+            [[Fraction(1, 2), Fraction(0)], [Fraction(0), Fraction(1)]],
+            [[Fraction(1), Fraction(0)], [Fraction(0), Fraction(1)]],
+            [[Fraction(1), Fraction(0)], [Fraction(0), Fraction(1)]],
+        ]
+        with self.assertRaises(alg.AlgebraSecurityError):
+            tt.verify_a3_padic_restriction_monotonicity(t_id, bad_maps, prime=2)
+        # Hostile: zero matrix in adelic height, invalid CAR degree, zero direction vector, malformed points, huge bits, Fraction subclass, non-empty proof when verify_min_tree=False
+        class _FracSub(Fraction):
+            pass
+
+        with self.assertRaises(alg.AlgebraSecurityError):
+            tt.verify_a3_matrix_adelic_height([[0, 0], [0, 0]])
+        with self.assertRaises(alg.AlgebraSecurityError):
+            tt.verify_a3_car_exterior_identity(3, 3)
+        with self.assertRaises(alg.AlgebraSecurityError):
+            tt.verify_a3_support_width_convexity([(0, 0), (1, 0)], [(0, 1), (1, 1)], [(0, 0)])
+        with self.assertRaises(alg.AlgebraSecurityError):
+            tt.verify_a3_support_width_convexity([(0, 0, 9), (1, 0)], [(0, 1), (1, 1)], [(1, 0)])
+        with self.assertRaises(alg.AlgebraSecurityError):
+            tt.verify_a3_support_width_convexity([42, (1, 0)], [(0, 1), (1, 1)], [(1, 0)])  # type: ignore[list-item]
+        with self.assertRaises(alg.AlgebraSecurityError):
+            tt.verify_a3_support_width_convexity([(1 << 5000, 0), (0, 0)], [(0, 0), (0, 0)], [(1, 0)])
+        with self.assertRaises(alg.AlgebraSecurityError):
+            tt.verify_a3_padic_restriction_monotonicity(
+                t_id,
+                [
+                    [[_FracSub(1), Fraction(0)], [Fraction(0), Fraction(1)]],
+                    [[Fraction(1), Fraction(0)], [Fraction(0), Fraction(1)]],
+                    [[Fraction(1), Fraction(0)], [Fraction(0), Fraction(1)]],
+                ],
+                prime=2,
+            )
+        with self.assertRaises(alg.AlgebraSecurityError):
+            tt.verify_width_minimax_cert(
+                {"schema": "ntkf-width-proof-1", "m": 2, "rows": [3], "proof": ["garbage"]},
+                verify_min_tree=False,
+            )
+
     def test_compendium_ntkf_and_tradeoffs_runner(self) -> None:
         comp_path = REPO_ROOT / "examples" / "nagi-tkf-discoveries.ntkf"
         raw = tc.read_bounded_regular_file(comp_path, tc.MAX_FILE_BYTES)

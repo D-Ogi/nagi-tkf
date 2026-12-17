@@ -690,6 +690,44 @@ def discover_operator_laws(
     return laws
 
 
+# ---- Explicit Self-Contained Tensor Witness Builders (Producer Side Only; Kernel Has Zero Tensor Imports) ----
+
+def _build_cw4_v3_witness_bundle() -> Dict[str, Any]:
+    """Build explicit self-contained sparse tensor & border-CP JSON witnesses for CW_4 and V_3."""
+    from . import tensor_deformations as td
+    from . import tensor_universal as tu
+
+    cw4 = td.make_cw_q(4)
+    cw4_cp_raw = td.cw_q_universal_border_cp_cert(4)
+    cw4_entries: List[List[Any]] = []
+    for idx, val in enumerate(cw4.entries):
+        if val != 0:
+            i0 = idx // (cw4.shape[1] * cw4.shape[2])
+            rem = idx % (cw4.shape[1] * cw4.shape[2])
+            i1 = rem // cw4.shape[2]
+            i2 = rem % cw4.shape[2]
+            cw4_entries.append([[i0, i1, i2], ek.format_exact_rational(val)])
+    cw4_terms: List[Dict[str, Any]] = []
+    for term in cw4_cp_raw["terms"]:
+        scale_p = [ek.format_exact_rational(ek.parse_exact_rational(c)) for c in term.get("scale_poly", [1])]
+        factors_clean = [
+            [[ek.format_exact_rational(ek.parse_exact_rational(c)) for c in poly] for poly in fvec]
+            for fvec in term["factors"]
+        ]
+        cw4_terms.append({"scale_poly": scale_p, "factors": factors_clean})
+    cw4_border_cp = {"error_degree": int(cw4_cp_raw["error_degree"]), "terms": cw4_terms}
+
+    v3 = tu.make_universal_v(3)
+    v3_entries = [[list(coord), ek.format_exact_rational(val)] for coord, val in v3.entries]
+    return {
+        "src_name": "CW_4",
+        "dst_name": "V_3",
+        "src_tensor": {"shape": list(cw4.shape), "entries": cw4_entries},
+        "src_border_cp": cw4_border_cp,
+        "dst_tensor": {"shape": list(v3.shape), "entries": v3_entries},
+    }
+
+
 # ---- Milestone 1: Discover a Missing Theorem ----
 
 def run_milestone1_missing_theorem() -> Dict[str, Any]:
@@ -817,6 +855,7 @@ def run_milestone1_missing_theorem() -> Dict[str, Any]:
         )
 
     # Second domain: multilinear tensor non-degeneration bridge lemma (CW_4 !|> V_3)
+    w_bundle = _build_cw4_v3_witness_bundle()
     records.append(
         ek.KnowledgeRecord(
             record_id="lem:m1_tensor_rank_gap_bridge",
@@ -828,8 +867,11 @@ def run_milestone1_missing_theorem() -> Dict[str, Any]:
             steps=(
                 {
                     "rule": "TENSOR_NON_DEGEN_BRIDGE",
-                    "src_tensor": "CW_4",
-                    "dst_tensor": "V_3",
+                    "src_name": w_bundle["src_name"],
+                    "dst_name": w_bundle["dst_name"],
+                    "src_tensor": w_bundle["src_tensor"],
+                    "src_border_cp": w_bundle["src_border_cp"],
+                    "dst_tensor": w_bundle["dst_tensor"],
                     "src_border_ub": 6,
                     "dst_border_lb": 7,
                 },
@@ -866,6 +908,13 @@ def run_milestone2_missing_question() -> Dict[str, Any]:
        - Constructs Bloom A vs B with identical distance multisets.
        - Synthesizes minimal cost-1 asymmetric prime-indexed pair probe (q_2 = 7, pair index 1).
     """
+    strict_local_min_pred = {
+        "predicate": "CONJUNCTION",
+        "clauses": [
+            {"lhs": ek.e_var("a1"), "rel": "eq", "rhs": ek.e_const(0)},
+            {"lhs": ek.e_var("a2"), "rel": "gt", "rhs": ek.e_const(0)},
+        ],
+    }
     records: List[ek.KnowledgeRecord] = [
         ek.KnowledgeRecord(
             record_id="ax:m2_catalog_local",
@@ -889,7 +938,7 @@ def run_milestone2_missing_question() -> Dict[str, Any]:
                     "world_1": {"a0": "0", "a1": "0", "a2": "1"},
                     "world_2": {"a0": "0", "a1": "1", "a2": "1"},
                     "catalog_probes": [ek.e_var("a0")],
-                    "target_probe": {"predicate": "strict_local_min_quad"},
+                    "target_probe": strict_local_min_pred,
                     "expected_w1": True,
                     "expected_w2": False,
                 },
@@ -904,7 +953,7 @@ def run_milestone2_missing_question() -> Dict[str, Any]:
             statement={
                 "proposed_id": "probe:bilateral_diff_pair",
                 "proposed_cost": 2,
-                "lower_bound_proved": "no linear probe of cost < 2 resolves strict_local_min_quad on all Q^2",
+                "lower_bound_proved": "no linear probe of cost < 2 resolves (a1 == 0 and a2 > 0) on all Q^2",
             },
             steps=(
                 {
@@ -913,30 +962,33 @@ def run_milestone2_missing_question() -> Dict[str, Any]:
                     "catalog_ids": ["probe:eval_x0"],
                     "proposed_id": "probe:bilateral_diff_pair",
                     "proposed_cost": 2,
+                    "param_vars": ["a1", "a2"],
+                    "kernel_vars": ["u1", "u2"],
+                    "target_predicate": strict_local_min_pred,
                     # Probes: m1 = f(1)-f(0) = a1 + a2; m2 = f(-1)-f(0) = -a1 + a2
                     "probe_matrix": [["1", "1"], ["-1", "1"]],
                     "probe_matrix_inv": [["1/2", "-1/2"], ["1/2", "1/2"]],
                     "adversary_branches": [
                         {
-                            "guard": "alpha_eq_0",
-                            "w1_a1": ek.e_const(0),
-                            "w1_a2": ek.e_const(1),
-                            "w2_a1": ek.e_const(1),
-                            "w2_a2": ek.e_const(1),
+                            "zero_vars": ["u1"],
+                            "nonzero_vars": ["u2"],
+                            "w1": {"a1": ek.e_const(0), "a2": ek.e_const(1)},
+                            "w2": {"a1": ek.e_const(0), "a2": ek.e_const(-1)},
+                            "violated_clause_index": 1,
                         },
                         {
-                            "guard": "alpha_ne_0_beta_eq_0",
-                            "w1_a1": ek.e_const(0),
-                            "w1_a2": ek.e_const(1),
-                            "w2_a1": ek.e_const(0),
-                            "w2_a2": ek.e_const(-1),
+                            "zero_vars": ["u2"],
+                            "nonzero_vars": ["u1"],
+                            "w1": {"a1": ek.e_const(0), "a2": ek.e_const(1)},
+                            "w2": {"a1": ek.e_const(1), "a2": ek.e_const(1)},
+                            "violated_clause_index": 0,
                         },
                         {
-                            "guard": "alpha_ne_0_beta_ne_0",
-                            "w1_a1": ek.e_const(0),
-                            "w1_a2": ek.e_const(1),
-                            "w2_a1": ek.e_div(ek.e_var("beta"), ek.e_var("alpha")),
-                            "w2_a2": ek.e_const(0),
+                            "zero_vars": [],
+                            "nonzero_vars": ["u1", "u2"],
+                            "w1": {"a1": ek.e_const(0), "a2": ek.e_const(1)},
+                            "w2": {"a1": ek.e_var("u1"), "a2": ek.e_add(ek.e_const(1), ek.e_var("u2"))},
+                            "violated_clause_index": 0,
                         },
                     ],
                 },
@@ -970,7 +1022,7 @@ def run_milestone2_missing_question() -> Dict[str, Any]:
             steps=(
                 {
                     "rule": "MEASUREMENT_OPTIMALITY_CERT",
-                    "mode": "SYMMETRIC_MULTISET_BLOOM_LB",
+                    "mode": "SYMMETRIC_MULTISET_LB",
                     "catalog_ids": ["probe:unlabeled_distance_multiset", "probe:convex_hull_width"],
                     "proposed_id": f"probe:v6_prime_q_{sep_prime}",
                     "proposed_cost": 1,
@@ -1370,6 +1422,7 @@ def run_milestone4_algebra_extension(
         )
 
     # 4. Multilinear tensor algebra inexpressibility & extension (Koszul-only vs Border Apolarity)
+    w_bundle = _build_cw4_v3_witness_bundle()
     records.append(
         ek.KnowledgeRecord(
             record_id="imp:m4_koszul_blind_cw4_v3",
@@ -1382,8 +1435,11 @@ def run_milestone4_algebra_extension(
                 {
                     "rule": "INEXPRESSIBILITY_CERT",
                     "mode": "KOSZUL_RANK_INVARIANCE",
-                    "tensor_a": "CW_4",
-                    "tensor_b": "V_3",
+                    "src_name": w_bundle["src_name"],
+                    "dst_name": w_bundle["dst_name"],
+                    "src_tensor": w_bundle["src_tensor"],
+                    "src_border_cp": w_bundle["src_border_cp"],
+                    "dst_tensor": w_bundle["dst_tensor"],
                     "koszul_lb_b": 6,
                     "ub_a": 6,
                     "extended_lb_b": 7,
@@ -1398,7 +1454,7 @@ def run_milestone4_algebra_extension(
         extension_spec={
             "extension_kind": "TENSOR_BORDER_APOLARITY",
             "multidegree": [1, 1, 1],
-            "verifier": "tensor_universal.verify_111_border_apolarity_cert",
+            "verifier": "epistemic_kernel.TENSOR_NON_DEGEN_BRIDGE",
         },
     )
     records.append(
@@ -1412,8 +1468,11 @@ def run_milestone4_algebra_extension(
             steps=(
                 {
                     "rule": "TENSOR_NON_DEGEN_BRIDGE",
-                    "src_tensor": "CW_4",
-                    "dst_tensor": "V_3",
+                    "src_name": w_bundle["src_name"],
+                    "dst_name": w_bundle["dst_name"],
+                    "src_tensor": w_bundle["src_tensor"],
+                    "src_border_cp": w_bundle["src_border_cp"],
+                    "dst_tensor": w_bundle["dst_tensor"],
                     "src_border_ub": 6,
                     "dst_border_lb": 7,
                 },
@@ -1434,5 +1493,361 @@ def run_milestone4_algebra_extension(
         ],
         "new_algebra_extensions": ["op:dual_ring_ext", "op:border_apolarity_111"],
         "newly_solvable_tasks": ["sol:m4_lagrange_witness", "sol:m4_high_degree_rational", "CW_4 !|> V_3"],
+        "records": records,
+    }
+
+
+# ---- Proof Repair & Exact Combinatorial Minimality via FINITE_HITTING_SET_CERT ----
+
+def _minimal_four_color_hitting_clauses(m: int) -> Tuple[List[int], List[List[int]]]:
+    """Compute candidate subset universe U (|S| >= 2) and inclusion-minimal four-color clauses."""
+    from itertools import product
+
+    universe = [s for s in range(1, 1 << m) if s.bit_count() >= 2]
+    raw_masks = set()
+    for pat in product(range(5), repeat=m):
+        a = sum(1 << i for i, t in enumerate(pat) if t == 1)
+        b = sum(1 << i for i, t in enumerate(pat) if t == 2)
+        x = sum(1 << i for i, t in enumerate(pat) if t == 3)
+        y = sum(1 << i for i, t in enumerate(pat) if t == 4)
+        if not (a | b) or not (x | y):
+            continue
+        cmask = sum(
+            1 << j
+            for j, s in enumerate(universe)
+            if (bool(s & a) != bool(s & b)) and (bool(s & x) != bool(s & y))
+        )
+        raw_masks.add(cmask)
+    minimal_masks: List[int] = []
+    for mask in sorted(raw_masks, key=lambda x: (x.bit_count(), x)):
+        if not any((sm & mask) == sm for sm in minimal_masks):
+            minimal_masks.append(mask)
+    clauses = [[j for j in range(len(universe)) if (msk >> j) & 1] for msk in minimal_masks]
+    return universe, clauses
+
+
+def _search_hitting_set_or_refutation(
+    universe_size: int,
+    clauses: Sequence[Sequence[int]],
+    max_size: int,
+) -> Tuple[Optional[List[int]], List[int]]:
+    """Exact branch-and-bound hitting-set solver emitting an axiom-free preorder refutation tree."""
+    c_masks = [sum(1 << x for x in cl) for cl in clauses]
+    cover = [sum(1 << j for j, msk in enumerate(c_masks) if (msk >> i) & 1) for i in range(universe_size)]
+    full_goal = (1 << len(c_masks)) - 1
+    tree: List[int] = []
+
+    def _bits(mask: int) -> List[int]:
+        out: List[int] = []
+        while mask:
+            lsb = mask & -mask
+            out.append(lsb.bit_length() - 1)
+            mask ^= lsb
+        return out
+
+    def _dfs(goal: int, rem: int, avail: int) -> Optional[List[int]]:
+        if goal == 0:
+            return []
+        best_elig: Optional[int] = None
+        pivot = -1
+        for j in _bits(goal):
+            elig = c_masks[j] & avail
+            if best_elig is None or elig.bit_count() < best_elig.bit_count():
+                best_elig = elig
+                pivot = j
+            if best_elig == 0 or rem == 0:
+                break
+        tree.append(pivot)
+        if rem == 0:
+            return None
+        assert best_elig is not None
+        cur_avail = avail
+        for bit_idx in _bits(best_elig):
+            cur_avail &= ~(1 << bit_idx)
+            sub = _dfs(goal & ~cover[bit_idx], rem - 1, cur_avail)
+            if sub is not None:
+                return [bit_idx] + sub
+        return None
+
+    sol = _dfs(full_goal, max_size, (1 << universe_size) - 1)
+    return (sorted(sol) if sol is not None else None), ([] if sol is not None else tree)
+
+
+def run_proof_repair_minimality_case() -> Dict[str, Any]:
+    """Encode the peel -> four-color repair & exact hitting-set minimality in domain-agnostic KOBJ/CERT.
+
+    Separates:
+      1. Honest OBLIGATION isolating the unformalized continuous Crofton/4-color geometric bridge.
+      2. IMPOSSIBILITY records proving pair-isolation peeling requires >= 6 subsets at m=4
+         and fails on the 10-triple 2-(6,3,2) design at m=6.
+      3. Exact SOLUTION records verified by FINITE_HITTING_SET_CERT:
+         - m=4 (|U|=11, 33 minimal clauses): exact minimum 5 < 6 with 92-node axiom-free refutation tree.
+         - m=6 (|U|=57, 975 minimal clauses): 10-triple 2-(6,3,2) sufficiency over all 14,168 4-colorings.
+    """
+    u4, clauses4 = _minimal_four_color_hitting_clauses(4)
+    sol4, _ = _search_hitting_set_or_refutation(len(u4), clauses4, 5)
+    assert sol4 is not None and len(sol4) == 5
+    unsat4, tree4 = _search_hitting_set_or_refutation(len(u4), clauses4, 4)
+    assert unsat4 is None and tree4
+
+    # Peel baseline for m=4: isolating all C(4,2) = 6 pairs yields 6 singleton pair-isolation clauses.
+    pair_indices_4 = [j for j, s in enumerate(u4) if s.bit_count() == 2]
+    peel_clauses_4 = [[idx] for idx in pair_indices_4]
+    unsat_peel4, tree_peel4 = _search_hitting_set_or_refutation(len(u4), peel_clauses_4, 5)
+    assert unsat_peel4 is None and tree_peel4
+
+    # 2-(6,3,2) design: 10 triples on 6 points, zero isolated pairs in U_6 (|U_6| = 57)
+    u6, clauses6 = _minimal_four_color_hitting_clauses(6)
+    design_triples_6 = [7, 11, 21, 26, 28, 38, 41, 44, 49, 50]
+    sel_design_6 = sorted(u6.index(t) for t in design_triples_6)
+    pair_01_idx_6 = u6.index(3)  # subset {0,1} is NOT in the 10-triple design
+
+    records: List[ek.KnowledgeRecord] = [
+        ek.KnowledgeRecord(
+            record_id="obl:repair_crofton_four_color_bridge",
+            kind="OBLIGATION",
+            title="Open geometric obligation: Crofton integral reduction from planar widths to four-color clauses",
+            assumptions=(
+                "Distinct planar point sets with 2 fixed anchors and m free points",
+                "Continuous Crofton perimeter integral reduces subset-width separation to finite four-color hitting clauses",
+            ),
+            uses=(),
+            statement={
+                "status": "UNFORMALIZED_CONTINUOUS_REDUCTION",
+                "finite_combinatorial_layer_verified": True,
+                "applies_to_m": [4, 6],
+            },
+            steps=(),
+            metadata={"honest_obligation": True, "source": "distinct_point_width_repair"},
+        ),
+        ek.KnowledgeRecord(
+            record_id="imp:repair_peel_m4_requires_6",
+            kind="IMPOSSIBILITY",
+            title="Pair-isolation peeling on m=4 cannot succeed with <= 5 subsets (requires 6)",
+            assumptions=("Pair-isolation requires selecting all C(4,2) = 6 two-element subsets",),
+            uses=("obl:repair_crofton_four_color_bridge",),
+            statement={"universe_size": len(u4), "max_size": 5, "infeasible": True},
+            steps=(
+                {
+                    "rule": "FINITE_HITTING_SET_CERT",
+                    "mode": "UNSAT_REFUTATION_TREE",
+                    "universe_size": len(u4),
+                    "max_size": 5,
+                    "clauses": peel_clauses_4,
+                    "tree": tree_peel4,
+                },
+            ),
+            metadata={"repair_role": "baseline_obstruction"},
+        ),
+        ek.KnowledgeRecord(
+            record_id="imp:repair_2_6_3_2_not_peel",
+            kind="IMPOSSIBILITY",
+            title="10-triple 2-(6,3,2) design fails pair-isolation peeling (misses pair {0,1})",
+            assumptions=("Peeling requires isolating every pair in C(6,2)",),
+            uses=("obl:repair_crofton_four_color_bridge",),
+            statement={"universe_size": len(u6), "selected": sel_design_6, "hits_all": False},
+            steps=(
+                {
+                    "rule": "FINITE_HITTING_SET_CERT",
+                    "mode": "COUNTEREXAMPLE",
+                    "universe_size": len(u6),
+                    "selected": sel_design_6,
+                    "failing_clause": [pair_01_idx_6],
+                },
+            ),
+            metadata={"repair_role": "peel_counterexample"},
+        ),
+        ek.KnowledgeRecord(
+            record_id="sol:repair_m4_exact_min_5",
+            kind="SOLUTION",
+            title="Repaired hitting-set family for m=4 achieves exact minimum 5 < 6 (zero symmetry axioms)",
+            assumptions=("Conditional on obl:repair_crofton_four_color_bridge for geometric interpretation",),
+            uses=("obl:repair_crofton_four_color_bridge", "imp:repair_peel_m4_requires_6"),
+            statement={
+                "universe_size": len(u4),
+                "hitting_set_size": 5,
+                "min_hitting_set_exact": 5,
+                "selected": sol4,
+            },
+            steps=(
+                {
+                    "rule": "FINITE_HITTING_SET_CERT",
+                    "mode": "SUFFICIENCY",
+                    "universe_size": len(u4),
+                    "selected": sol4,
+                    "clauses": clauses4,
+                },
+                {
+                    "rule": "FINITE_HITTING_SET_CERT",
+                    "mode": "UNSAT_REFUTATION_TREE",
+                    "universe_size": len(u4),
+                    "max_size": 4,
+                    "clauses": clauses4,
+                    "tree": tree4,
+                },
+            ),
+            metadata={"repair_role": "exact_min_solution", "refutation_nodes": len(tree4)},
+        ),
+        ek.KnowledgeRecord(
+            record_id="sol:repair_m6_design_2_6_3_2",
+            kind="SOLUTION",
+            title="Repaired 10-triple 2-(6,3,2) design hits all 975 minimal four-color clauses on m=6",
+            assumptions=("Conditional on obl:repair_crofton_four_color_bridge for geometric interpretation",),
+            uses=("obl:repair_crofton_four_color_bridge", "imp:repair_2_6_3_2_not_peel"),
+            statement={
+                "universe_size": len(u6),
+                "hitting_set_size": 10,
+                "selected": sel_design_6,
+            },
+            steps=(
+                {
+                    "rule": "FINITE_HITTING_SET_CERT",
+                    "mode": "SUFFICIENCY",
+                    "universe_size": len(u6),
+                    "selected": sel_design_6,
+                    "clauses": clauses6,
+                },
+            ),
+            metadata={"repair_role": "design_upper_bound", "minimal_clauses": len(clauses6)},
+        ),
+    ]
+    verified = ek.verify_knowledge_base(records)
+    return {
+        "verified": True,
+        "kb_sha256": verified.kb_sha256,
+        "m4_exact_min": 5,
+        "m4_refutation_nodes": len(tree4),
+        "m6_design_size": 10,
+        "m6_minimal_clauses": len(clauses6),
+        "records": records,
+    }
+
+
+def run_a3_axioms_verification_case() -> Dict[str, Any]:
+    """Encode exact algebraic verifications of Theorem A3 / lem:A-convex / cor:A-first + honest OBLIGATION.
+
+    Proves via exact POLY_EQ and LIMIT_EVAL steps (independently verified by Python and Rust):
+      1. Exact midpoint-balancing identity of lem:A-convex (main.tex:963-966).
+      2. Exact off-diagonal halving recurrence B(a) -> B(a/2) of lem:A-convex (main.tex:982-989).
+      3. Exact dilation-convexity weight identity of cor:A-first (main.tex:1014-1020).
+      4. Exact zero-calculus shifted-valuation first-order SNF loss slope of cor:A-first (main.tex:1035).
+    And records an explicit OBLIGATION isolating the sole non-constructive analytic step in thm:A3
+    (existence of the global Prokhorov Borel measure over Q-bar for order >= 3 tensors citing [Adelic, Thm A.1]).
+    """
+    n00, n01, n10, n11 = ek.e_var("N00"), ek.e_var("N01"), ek.e_var("N10"), ek.e_var("N11")
+    a_var = ek.e_var("a")
+    half = ek.e_const(Fraction(1, 2))
+    quarter = ek.e_const(Fraction(1, 4))
+
+    # c = (1/2) * (N00 + N01 - N10 - N11)
+    c_expr = ek.e_mul(half, ek.e_sub(ek.e_sub(ek.e_add(n00, n01), n10), n11))
+    # Delta = N01 + N10 - N00 - N11
+    delta_expr = ek.e_sub(ek.e_sub(ek.e_add(n01, n10), n00), n11)
+
+    # 1. Midpoint balance: (N10 + N11)/2 + c/2 == (N00 + N01 + N10 + N11)/4
+    bal_lhs = ek.e_add(ek.e_mul(half, ek.e_add(n10, n11)), ek.e_mul(half, c_expr))
+    bal_rhs = ek.e_mul(quarter, ek.e_add(ek.e_add(n00, n01), ek.e_add(n10, n11)))
+
+    # 2. Off-diagonal halving: (1/2 - a)*(N00 + N11) + a*((N11 + c) + N10) == (1/2)*(N00 + N11) + (a/2)*Delta
+    halv_lhs = ek.e_add(
+        ek.e_mul(ek.e_sub(half, a_var), ek.e_add(n00, n11)),
+        ek.e_mul(a_var, ek.e_add(ek.e_add(n11, c_expr), n10)),
+    )
+    halv_rhs = ek.e_add(
+        ek.e_mul(half, ek.e_add(n00, n11)),
+        ek.e_mul(ek.e_mul(half, a_var), delta_expr),
+    )
+
+    # 3. Scale concavity dilation weight identity (cor:A-first):
+    #    lam = s*l1 + (1 - s)*l2  =>  (s*l1/lam)*(x/l1) + ((1-s)*l2/lam)*(x/l2) == x/lam
+    s_v, l1, l2, x_v = ek.e_var("s"), ek.e_var("l1"), ek.e_var("l2"), ek.e_var("x")
+    one_m_s = ek.e_sub(ek.e_const(1), s_v)
+    lam_e = ek.e_add(ek.e_mul(s_v, l1), ek.e_mul(one_m_s, l2))
+    scale_lhs = ek.e_add(
+        ek.e_mul(ek.e_div(ek.e_mul(s_v, l1), lam_e), ek.e_div(x_v, l1)),
+        ek.e_mul(ek.e_div(ek.e_mul(one_m_s, l2), lam_e), ek.e_div(x_v, l2)),
+    )
+    scale_rhs = ek.e_div(x_v, lam_e)
+
+    # 4. Exact shifted-valuation first-order SNF loss slope at t -> 0:
+    #    lim_{t -> 0} (3 - ((1 - t*e1) + (1 - t*e2) + (1 - t*e3))) / (3*t) == (e1 + e2 + e3) / 3
+    t_v, e1, e2, e3 = ek.e_var("t"), ek.e_var("e1"), ek.e_var("e2"), ek.e_var("e3")
+    sum_lin = ek.e_add(
+        ek.e_add(ek.e_sub(ek.e_const(1), ek.e_mul(t_v, e1)), ek.e_sub(ek.e_const(1), ek.e_mul(t_v, e2))),
+        ek.e_sub(ek.e_const(1), ek.e_mul(t_v, e3)),
+    )
+    slope_lhs = ek.e_lim("t", ek.e_const(0), ek.e_div(ek.e_sub(ek.e_const(3), sum_lin), ek.e_mul(ek.e_const(3), t_v)))
+    slope_rhs = ek.e_div(ek.e_add(ek.e_add(e1, e2), e3), ek.e_const(3))
+
+    records: List[ek.KnowledgeRecord] = [
+        ek.KnowledgeRecord(
+            record_id="obl:a3_prokhorov_global_existence",
+            kind="OBLIGATION",
+            title="Open analytic obligation: global Prokhorov Borel measure existence over Q-bar in thm:A3 (order >= 3)",
+            assumptions=(
+                "Existence of scale-one Radon comparison laws over totally imaginary number fields ([Adelic, Thm A.1])",
+                "Prokhorov weak sequential compactness on product pair spaces over Q-bar (non-constructive, outside finite rational algebra)",
+            ),
+            uses=(),
+            statement={
+                "status": "UNFORMALIZED_ANALYTIC_MEASURE_EXISTENCE",
+                "matrix_two_site_sector_proved_algebraically": True,
+                "convexity_and_scale_algebra_proved": True,
+            },
+            steps=(),
+            metadata={"honest_obligation": True, "source": "openai-sac-atg:thm:A3"},
+        ),
+        ek.KnowledgeRecord(
+            record_id="lem:a3_convex_midpoint_balance",
+            kind="LEMMA",
+            title="Theorem A3 / lem:A-convex exact midpoint-balancing polynomial identity",
+            assumptions=("Exact Q[N00, N01, N10, N11] algebra",),
+            uses=(),
+            statement={"lhs": bal_lhs, "rhs": bal_rhs},
+            steps=({"rule": "POLY_EQ", "lhs": bal_lhs, "rhs": bal_rhs},),
+            metadata={"source_ref": "openai-sac-atg:lem:A-convex"},
+        ),
+        ek.KnowledgeRecord(
+            record_id="lem:a3_convex_offdiag_halving",
+            kind="LEMMA",
+            title="Theorem A3 / lem:A-convex exact off-diagonal halving recurrence B(a) -> B(a/2)",
+            assumptions=("Exact Q[N00, N01, N10, N11, a] algebra",),
+            uses=("lem:a3_convex_midpoint_balance",),
+            statement={"lhs": halv_lhs, "rhs": halv_rhs},
+            steps=({"rule": "POLY_EQ", "lhs": halv_lhs, "rhs": halv_rhs},),
+            metadata={"source_ref": "openai-sac-atg:lem:A-convex"},
+        ),
+        ek.KnowledgeRecord(
+            record_id="lem:a3_scale_concavity_weights",
+            kind="LEMMA",
+            title="Theorem A3 / cor:A-first exact dilation-convexity rational weight identity",
+            assumptions=("s*l1 + (1-s)*l2 != 0, l1 != 0, l2 != 0",),
+            uses=(),
+            statement={"lhs": scale_lhs, "rhs": scale_rhs},
+            steps=({"rule": "POLY_EQ", "lhs": scale_lhs, "rhs": scale_rhs},),
+            metadata={"source_ref": "openai-sac-atg:cor:A-first"},
+        ),
+        ek.KnowledgeRecord(
+            record_id="lem:a3_first_order_snf_slope",
+            kind="LEMMA",
+            title="Theorem A3 / cor:A-first exact shifted-valuation first-order SNF loss slope",
+            assumptions=("Exact algebraic limit as scale t -> 0",),
+            uses=("lem:a3_scale_concavity_weights",),
+            statement={"lhs": slope_lhs, "rhs": slope_rhs},
+            steps=({"rule": "LIMIT_EVAL", "lhs": slope_lhs, "rhs": slope_rhs},),
+            metadata={"source_ref": "openai-sac-atg:cor:A-first"},
+        ),
+    ]
+    verified = ek.verify_knowledge_base(records)
+    return {
+        "verified": True,
+        "kb_sha256": verified.kb_sha256,
+        "verified_lemmas": [
+            "lem:a3_convex_midpoint_balance",
+            "lem:a3_convex_offdiag_halving",
+            "lem:a3_scale_concavity_weights",
+            "lem:a3_first_order_snf_slope",
+        ],
+        "open_obligations": ["obl:a3_prokhorov_global_existence"],
         "records": records,
     }

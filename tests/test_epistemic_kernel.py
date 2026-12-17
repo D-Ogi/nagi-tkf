@@ -99,9 +99,14 @@ class TestEpistemicKernelMath(unittest.TestCase):
 
 class TestEpistemicKernelHostileSecurity(unittest.TestCase):
     def test_reject_floats_and_bools(self) -> None:
-        for bad in (1.5, float("nan"), float("inf"), True, False, "1.5", "1e3"):
+        for bad in (
+            1.5, float("nan"), float("inf"), True, False, "1.5", "1e3",
+            "1/-2", "1/+2", "1_000", "1 / 2", "1/0",
+        ):
             with self.assertRaises(ek.EpistemicSecurityError):
                 ek.parse_exact_rational(bad)
+        self.assertEqual(ek.parse_exact_rational("-1/2"), Fraction(-1, 2))
+        self.assertEqual(ek.parse_exact_rational("+1/2"), Fraction(1, 2))
 
     def test_reject_dummy_step_conclusion_forgery(self) -> None:
         # Attacker claims x == 0 in statement, supplies valid dummy step 1 == 1!
@@ -366,7 +371,7 @@ class TestEpistemicKernelHostileSecurity(unittest.TestCase):
         with self.assertRaises(ek.EpistemicSecurityError):
             ek.verify_knowledge_base([biv])
 
-        # PoC 12: zero denominator, missing a1/a2, non-dict target_probe in TWO_WORLDS_SPLIT
+        # PoC 12: zero denominator, missing vars in CONJUNCTION, non-dict target_probe in TWO_WORLDS_SPLIT
         for bad_step in (
             {
                 "rule": "TWO_WORLDS_SPLIT",
@@ -382,7 +387,10 @@ class TestEpistemicKernelHostileSecurity(unittest.TestCase):
                 "world_1": {"a0": "0"},
                 "world_2": {"a0": "0"},
                 "catalog_probes": [ek.e_var("a0")],
-                "target_probe": {"predicate": "strict_local_min_quad"},
+                "target_probe": {
+                    "predicate": "CONJUNCTION",
+                    "clauses": [{"lhs": ek.e_var("a1"), "rel": "eq", "rhs": ek.e_const(0)}],
+                },
                 "expected_w1": True,
                 "expected_w2": False,
             },
@@ -408,10 +416,10 @@ class TestEpistemicKernelHostileSecurity(unittest.TestCase):
             with self.assertRaises(ek.EpistemicSecurityError):
                 ek.verify_knowledge_base([rec])
 
-        # PoC 13: non-list catalog_ids, bool proposed_cost=True, and huge prime DoS in Bloom LB
+        # PoC 13: non-list catalog_ids, bool proposed_cost=True, and huge prime DoS in SYMMETRIC_MULTISET_LB
         bloom_base = {
             "rule": "MEASUREMENT_OPTIMALITY_CERT",
-            "mode": "SYMMETRIC_MULTISET_BLOOM_LB",
+            "mode": "SYMMETRIC_MULTISET_LB",
             "catalog_ids": ["c0"],
             "proposed_id": "p1",
             "proposed_cost": 1,
@@ -438,6 +446,437 @@ class TestEpistemicKernelHostileSecurity(unittest.TestCase):
             )
             with self.assertRaises(ek.EpistemicSecurityError):
                 ek.verify_knowledge_base([rec])
+
+    def test_kernel_zero_tensor_imports_and_zero_domain_hardcoding(self) -> None:
+        import ast
+        import pathlib
+
+        kpath = pathlib.Path(__file__).resolve().parents[1] / "src" / "nagi_tkf" / "epistemic_kernel.py"
+        src = kpath.read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotIn("tensor_", alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                self.assertNotIn("tensor_", node.module or "")
+                for alias in node.names:
+                    self.assertNotIn("tensor_", alias.name)
+        for forbidden in ("CW_4", "V_3", "strict_local_min_quad", "SYMMETRIC_MULTISET_BLOOM_LB"):
+            self.assertNotIn(forbidden, src)
+
+    def test_finite_hitting_set_cert_positive_and_hostile_attacks(self) -> None:
+        # Positive: universe {0,1,2}, clauses {0,1},{1,2},{0,2} => exact min hitting set = 2
+        clauses = [[0, 1], [1, 2], [0, 2]]
+        # Refutation tree for max_size = 1: root clause 0 ({0,1}) -> branch 0 misses clause 1 ({1,2});
+        # branch 1 misses clause 2 ({0,2})!
+        rec_ok = ek.KnowledgeRecord(
+            record_id="sol:k3_hit",
+            kind="SOLUTION",
+            title="Exact min hitting set = 2 for K3 triangle clauses",
+            assumptions=(),
+            uses=(),
+            statement={"universe_size": 3, "hitting_set_size": 2, "min_hitting_set_exact": 2, "selected": [0, 1]},
+            steps=(
+                {
+                    "rule": "FINITE_HITTING_SET_CERT",
+                    "mode": "SUFFICIENCY",
+                    "universe_size": 3,
+                    "selected": [0, 1],
+                    "clauses": clauses,
+                },
+                {
+                    "rule": "FINITE_HITTING_SET_CERT",
+                    "mode": "UNSAT_REFUTATION_TREE",
+                    "universe_size": 3,
+                    "max_size": 1,
+                    "clauses": clauses,
+                    "tree": [0, 1, 2],
+                },
+            ),
+        )
+        vkb = ek.verify_knowledge_base([rec_ok])
+        self.assertIn("sol:k3_hit", vkb.records)
+
+        # Hostile 1: truncated refutation tree
+        for bad_tree in ([0, 1], [0, 1, 2, 0], [0, 0, 2]):
+            bad_rec = ek.KnowledgeRecord(
+                record_id="imp:bad_tree",
+                kind="IMPOSSIBILITY",
+                title="Bad tree",
+                assumptions=(),
+                uses=(),
+                statement={"universe_size": 3, "max_size": 1, "infeasible": True},
+                steps=(
+                    {
+                        "rule": "FINITE_HITTING_SET_CERT",
+                        "mode": "UNSAT_REFUTATION_TREE",
+                        "universe_size": 3,
+                        "max_size": 1,
+                        "clauses": clauses,
+                        "tree": bad_tree,
+                    },
+                ),
+            )
+            with self.assertRaises(ek.EpistemicSecurityError):
+                ek.verify_knowledge_base([bad_rec])
+
+        # Hostile 2: mismatched clauses between SUFFICIENCY and UNSAT_REFUTATION_TREE (forgery attempt!)
+        forged_opt = ek.KnowledgeRecord(
+            record_id="sol:forged_opt",
+            kind="SOLUTION",
+            title="Forged optimality pairing unrelated clauses",
+            assumptions=(),
+            uses=(),
+            statement={"universe_size": 3, "hitting_set_size": 2, "min_hitting_set_exact": 2},
+            steps=(
+                {
+                    "rule": "FINITE_HITTING_SET_CERT",
+                    "mode": "SUFFICIENCY",
+                    "universe_size": 3,
+                    "selected": [0, 1],
+                    "clauses": [[0, 1]],
+                },
+                {
+                    "rule": "FINITE_HITTING_SET_CERT",
+                    "mode": "UNSAT_REFUTATION_TREE",
+                    "universe_size": 3,
+                    "max_size": 1,
+                    "clauses": clauses,
+                    "tree": [0, 1, 2],
+                },
+            ),
+        )
+        with self.assertRaises(ek.EpistemicSecurityError):
+            ek.verify_knowledge_base([forged_opt])
+
+        # Hostile 3: forged border-CP witness in TENSOR_NON_DEGEN_BRIDGE
+        bad_bridge = ek.KnowledgeRecord(
+            record_id="lem:bad_bridge",
+            kind="LEMMA",
+            title="Bogus tensor bridge",
+            assumptions=(),
+            uses=(),
+            statement={"relation": "NON_DEGENERATION", "ub": 1, "lb": 3},
+            steps=(
+                {
+                    "rule": "TENSOR_NON_DEGEN_BRIDGE",
+                    "src_tensor": {"shape": [2, 2, 2], "entries": [[[0, 0, 0], "1"], [[1, 1, 1], "1"]]},
+                    "src_border_cp": {
+                        "error_degree": 0,
+                        "terms": [{"scale_poly": ["1"], "factors": [[["1"], ["0"]], [["1"], ["0"]], [["1"], ["0"]]]}],
+                    },
+                    "dst_tensor": {"shape": [2, 2, 2], "entries": [[[0, 0, 0], "1"], [[1, 1, 1], "1"]]},
+                    "src_border_ub": 1,
+                    "dst_border_lb": 3,
+                },
+            ),
+        )
+        with self.assertRaises(ek.EpistemicSecurityError):
+            ek.verify_knowledge_base([bad_bridge])
+
+    def test_audit_regressions_dos_forgery_soundness_and_strict_types(self) -> None:
+        # 1. BLOCKER-1: Exponential macro DAG blowup (k=10 -> 2^10 expansions) MUST be blocked by shared fuel!
+        recs: list[ek.KnowledgeRecord] = [
+            ek.KnowledgeRecord(
+                record_id="opdef:f0",
+                kind="OPERATOR_DEF",
+                title="Base identity op",
+                assumptions=(),
+                uses=(),
+                statement={"op_id": "op:f0"},
+                steps=(),
+                operator_def=ek.OperatorDef(op_id="op:f0", kind="MACRO_SCHEMA", params=("x",), body=ek.e_hole(0)),
+            )
+        ]
+        for k in range(1, 10):
+            prev = f"op:f{k - 1}"
+            recs.append(
+                ek.KnowledgeRecord(
+                    record_id=f"opdef:f{k}",
+                    kind="OPERATOR_DEF",
+                    title=f"Doubling macro {k}",
+                    assumptions=(),
+                    uses=(f"opdef:f{k - 1}",),
+                    statement={"op_id": f"op:f{k}"},
+                    steps=(),
+                    operator_def=ek.OperatorDef(
+                        op_id=f"op:f{k}",
+                        kind="MACRO_SCHEMA",
+                        params=("x",),
+                        body=ek.e_add(ek.e_call(prev, [ek.e_hole(0)]), ek.e_call(prev, [ek.e_hole(0)])),
+                    ),
+                )
+            )
+        recs.append(
+            ek.KnowledgeRecord(
+                record_id="thm:exp_bomb",
+                kind="THEOREM",
+                title="Exponential macro bomb",
+                assumptions=(),
+                uses=("opdef:f9",),
+                statement={"lhs": ek.e_call("op:f9", [ek.e_const(1)]), "rhs": ek.e_const(512)},
+                steps=({"rule": "POLY_EQ", "lhs": ek.e_call("op:f9", [ek.e_const(1)]), "rhs": ek.e_const(512)},),
+            )
+        )
+        with self.assertRaises(ek.EpistemicSecurityError):
+            ek.verify_knowledge_base(recs)
+
+        # 1b. Direct self-recursion in MACRO_SCHEMA.body MUST be rejected!
+        rec_self = ek.KnowledgeRecord(
+            record_id="opdef:self_rec",
+            kind="OPERATOR_DEF",
+            title="Self recursive macro",
+            assumptions=(),
+            uses=(),
+            statement={"op_id": "op:self_rec"},
+            steps=(),
+            operator_def=ek.OperatorDef(
+                op_id="op:self_rec",
+                kind="MACRO_SCHEMA",
+                params=("x",),
+                body=ek.e_call("op:self_rec", [ek.e_hole(0)]),
+            ),
+        )
+        with self.assertRaises(ek.EpistemicSecurityError):
+            ek.verify_knowledge_base([rec_self])
+
+        # 2. BLOCKER-2: Exponential subst DAG blowup MUST be rejected by bounded subst_expr!
+        e = ek.e_add(ek.e_var("x14"), ek.e_var("x14"))
+        for i in range(14, 0, -1):
+            e = ek.e_subst(e, f"x{i}", ek.e_add(ek.e_var(f"x{i - 1}"), ek.e_var(f"x{i - 1}")))
+        e = ek.e_subst(e, "x0", ek.e_const(1))
+        with self.assertRaises(ek.EpistemicSecurityError):
+            ek.eval_expr_exact(e)
+
+        # 3. BLOCKER-3: Free-variable collision in MACRO_SCHEMA.body MUST be rejected!
+        with self.assertRaises(ek.EpistemicSecurityError):
+            ek.OperatorDef.from_dict(
+                {"op_id": "op:free_var_leak", "kind": "MACRO_SCHEMA", "params": ["F", "v"], "body": ek.e_var("LA")}
+            )
+
+        # 4. BLOCKER-4: d=3 kernel-direction adversary rejects cost-2 predicate forged as cost-3 AND rejects poles!
+        pred_cost2 = {
+            "predicate": "CONJUNCTION",
+            "clauses": [
+                {"lhs": ek.e_var("p1"), "rel": "eq", "rhs": ek.e_const(0)},
+                {"lhs": ek.e_var("p2"), "rel": "gt", "rhs": ek.e_const(0)},
+            ],
+        }
+        # On kernel branch u=(0, 0, u3), proportionality forces w1[p1]==w2[p1] and w1[p2]==w2[p2], so flipping fails!
+        forged_d3 = ek.KnowledgeRecord(
+            record_id="meas:forged_d3",
+            kind="MEASUREMENT_DESIGN",
+            title="Forged cost-3 LB on cost-2 predicate",
+            assumptions=(),
+            uses=(),
+            statement={"proposed_id": "probe:p3", "proposed_cost": 3},
+            steps=(
+                {
+                    "rule": "MEASUREMENT_OPTIMALITY_CERT",
+                    "mode": "LINEAR_ADVERSARY_LB",
+                    "catalog_ids": ["probe:p0"],
+                    "proposed_id": "probe:p3",
+                    "proposed_cost": 3,
+                    "param_vars": ["p1", "p2", "p3"],
+                    "kernel_vars": ["u1", "u2", "u3"],
+                    "target_predicate": pred_cost2,
+                    "probe_matrix": [["1", "0", "0"], ["0", "1", "0"], ["0", "0", "1"]],
+                    "probe_matrix_inv": [["1", "0", "0"], ["0", "1", "0"], ["0", "0", "1"]],
+                    "adversary_branches": [
+                        {
+                            "zero_vars": ["u1", "u2"],
+                            "nonzero_vars": ["u3"],
+                            "w1": {"p1": ek.e_const(0), "p2": ek.e_const(1), "p3": ek.e_const(0)},
+                            "w2": {"p1": ek.e_const(0), "p2": ek.e_const(-1), "p3": ek.e_const(0)},
+                            "violated_clause_index": 1,
+                        },
+                    ],
+                },
+            ),
+        )
+        with self.assertRaises(ek.EpistemicSecurityError):
+            ek.verify_knowledge_base([forged_d3])
+
+        # 5. MUST-FIX-2: Trailing newline in ident/var/rational and bool==int conclusion confusion MUST fail!
+        for bad_id in ("ax:foo\n", "x\n"):
+            with self.assertRaises(ek.EpistemicSecurityError):
+                ek._check_ident(bad_id)
+        with self.assertRaises(ek.EpistemicSecurityError):
+            ek._check_var("x\n")
+        with self.assertRaises(ek.EpistemicSecurityError):
+            ek.parse_exact_rational("1/\n2")
+        from nagi_tkf import core as tc
+        self.assertIsNone(tc._SAFE_ART_NAME_RE.match("readme.txt\n"))
+        bool_hit = ek.KnowledgeRecord(
+            record_id="sol:bool_hit",
+            kind="SOLUTION",
+            title="Bool confused with int in hitting set",
+            assumptions=(),
+            uses=(),
+            statement={"universe_size": 1, "hitting_set_size": 1, "selected": [False], "min_hitting_set_exact": True},
+            steps=(
+                {
+                    "rule": "FINITE_HITTING_SET_CERT",
+                    "mode": "SUFFICIENCY",
+                    "universe_size": 1,
+                    "selected": [0],
+                    "clauses": [[0]],
+                },
+                {
+                    "rule": "FINITE_HITTING_SET_CERT",
+                    "mode": "UNSAT_REFUTATION_TREE",
+                    "universe_size": 1,
+                    "max_size": 0,
+                    "clauses": [[0]],
+                    "tree": [0],
+                },
+            ),
+        )
+        with self.assertRaises(ek.EpistemicSecurityError):
+            ek.verify_knowledge_base([bool_hit])
+
+        # 6. MUST-FIX-1 & N1: Malformed q_witness and literal __ext_h in LOCAL_EXTREMUM_CERT MUST raise EpistemicSecurityError!
+        for bad_qw in ("not_an_expr", ek.e_add(ek.e_const(1), ek.e_var("__ext_h"))):
+            bad_ext = ek.KnowledgeRecord(
+                record_id="sol:bad_qw",
+                kind="SOLUTION",
+                title="Bad q_witness",
+                assumptions=(),
+                uses=(),
+                statement={"opt_kind": "min", "x_star": "0", "opt_value": "0"},
+                steps=(
+                    {
+                        "rule": "LOCAL_EXTREMUM_CERT",
+                        "objective": ek.e_pow(ek.e_var("x"), 2),
+                        "var": "x",
+                        "x_star": "0",
+                        "opt_kind": "min",
+                        "opt_value": "0",
+                        "even_order_k": 1,
+                        "q_witness": bad_qw,
+                    },
+                ),
+            )
+            with self.assertRaises(ek.EpistemicSecurityError):
+                ek.verify_knowledge_base([bad_ext])
+
+        # 7. MUST-FIX-3: Zero/duplicate stencil offsets MUST be rejected!
+        bad_stencil = ek.KnowledgeRecord(
+            record_id="imp:dup_s",
+            kind="IMPOSSIBILITY",
+            title="Duplicate stencil",
+            assumptions=(),
+            uses=(),
+            statement={"stencil_size": 3, "inexpressible": True},
+            steps=(
+                {
+                    "rule": "INEXPRESSIBILITY_CERT",
+                    "mode": "FINITE_STENCIL_INVARIANCE",
+                    "base_generators": ["const", "var_x0", "eval_stencil"],
+                    "x0": "0",
+                    "stencil_offsets": ["1", "1"],
+                    "witness_f1": ek.e_const(0),
+                    "witness_f2": ek.e_mul(ek.e_var("x"), ek.e_sub(ek.e_var("x"), ek.e_const(1))),
+                    "var": "x",
+                },
+            ),
+        )
+        with self.assertRaises(ek.EpistemicSecurityError):
+            ek.verify_knowledge_base([bad_stencil])
+
+        # 8. Recheck MUST-FIX-1: Deep 60-macro x depth-27 chain (1,620 logical frames) MUST pass iteratively without RecursionError!
+        def _wrap_pow1(inner: ek.Expr, layers: int) -> ek.Expr:
+            cur = inner
+            for _ in range(layers):
+                cur = ek.e_pow(cur, 1)
+            return cur
+
+        deep_recs: list[ek.KnowledgeRecord] = [
+            ek.KnowledgeRecord(
+                record_id="opdef:r0",
+                kind="OPERATOR_DEF",
+                title="Base identity op",
+                assumptions=(),
+                uses=(),
+                statement={"op_id": "op:r0"},
+                steps=(),
+                operator_def=ek.OperatorDef(op_id="op:r0", kind="MACRO_SCHEMA", params=("x",), body=_wrap_pow1(ek.e_hole(0), 25)),
+            )
+        ]
+        for k in range(1, 60):
+            deep_recs.append(
+                ek.KnowledgeRecord(
+                    record_id=f"opdef:r{k}",
+                    kind="OPERATOR_DEF",
+                    title=f"Deep chain {k}",
+                    assumptions=(),
+                    uses=(f"opdef:r{k - 1}",),
+                    statement={"op_id": f"op:r{k}"},
+                    steps=(),
+                    operator_def=ek.OperatorDef(
+                        op_id=f"op:r{k}",
+                        kind="MACRO_SCHEMA",
+                        params=("x",),
+                        body=_wrap_pow1(ek.e_call(f"op:r{k - 1}", [ek.e_hole(0)]), 25),
+                    ),
+                )
+            )
+        deep_recs.append(
+            ek.KnowledgeRecord(
+                record_id="lem:deep_ok",
+                kind="LEMMA",
+                title="Deep iterative macro chain passes cleanly",
+                assumptions=(),
+                uses=("opdef:r59",),
+                statement={"lhs": ek.e_call("op:r59", [ek.e_const(7)]), "rhs": ek.e_const(7)},
+                steps=({"rule": "POLY_EQ", "lhs": ek.e_call("op:r59", [ek.e_const(7)]), "rhs": ek.e_const(7)},),
+            )
+        )
+        vkb_deep = ek.verify_knowledge_base(deep_recs)
+        self.assertIn("lem:deep_ok", vkb_deep.records)
+
+        # 9. Recheck MUST-FIX-2: IMPOSSIBILITY shadowing (stencil + unproved hitting-set/koszul or stray universe_size) MUST fail!
+        for bad_imp_stmt in (
+            {
+                "stencil_size": 1,
+                "inexpressible": True,
+                "universe_size": 64,
+                "max_size": 63,
+                "infeasible": True,
+            },
+            {
+                "stencil_size": 1,
+                "inexpressible": True,
+                "universe_size": 999,
+            },
+        ):
+            shadowed_imp = ek.KnowledgeRecord(
+                record_id="imp:shadowed",
+                kind="IMPOSSIBILITY",
+                title="Shadowed impossibility",
+                assumptions=(),
+                uses=(),
+                statement=bad_imp_stmt,
+                steps=(
+                    {
+                        "rule": "INEXPRESSIBILITY_CERT",
+                        "mode": "FINITE_STENCIL_INVARIANCE",
+                        "base_generators": ["const", "var_x0", "eval_stencil"],
+                        "x0": "0",
+                        "stencil_offsets": [],
+                        "witness_f1": ek.e_const(0),
+                        "witness_f2": ek.e_var("x"),
+                        "var": "x",
+                    },
+                ),
+            )
+            with self.assertRaises(ek.EpistemicSecurityError):
+                ek.verify_knowledge_base([shadowed_imp])
+
+        # 10. Recheck SHOULD-FIX-1: 10**4300 boundary raises EpistemicSecurityError (NOT uncaught ValueError)!
+        with self.assertRaises(ek.EpistemicSecurityError):
+            ek._assert_no_floats(10 ** 4300, "boundary_test")
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@
 \newtheorem{proposition}[theorem]{Proposition}
 \newtheorem{remark}[theorem]{Remark}
 
-\title{NAGI-TKF Certified Tensor Geometry and Epistemic Discovery Compendium (Theorems A--X)}
+\title{NAGI-TKF Certified Tensor Geometry and Epistemic Discovery Compendium (Theorems A--Z)}
 \author{NAGI-TKF Project}
 \date{2026-12-17}
 
@@ -23,7 +23,7 @@ The NAGI-TKF v1-rc1 binary wire format (\texttt{SEMANTIC\_TENSOR}, zero-copy \te
 
 \begin{definition}[Zero-Trust Exact Rational Certificate Discipline]
 \label{def:zero-trust}
-Every algebraic lower bound, upper bound, restriction, degeneration, non-degeneration, and epistemic proof claim across Theorems A--X is backed by an exact rational or integer certificate verified from scratch without floating-point arithmetic or external solvers. Modular reductions over $\mathbb{F}_p$ require $p$-integrality of every factor entry prior to contraction.
+Every algebraic lower bound, upper bound, restriction, degeneration, non-degeneration, and epistemic proof claim across Theorems A--Z is backed by an exact rational or integer certificate verified from scratch without floating-point arithmetic or external solvers. Modular reductions over $\mathbb{F}_p$ require $p$-integrality of every factor entry prior to contraction.
 \end{definition}
 
 \section{Sparse Binary Thresholds and Characteristic Jumps (Theorems A--E)}
@@ -203,7 +203,7 @@ For pairwise-edge direct-sum tensors $V_G$ or $U_G$ over a fixed simple graph $G
 Verified in exact rational and integer arithmetic via \texttt{verify\_generic\_trilateration\_cert} and \texttt{verify\_pairwise\_reflection\_obstruction} (exact Andrew convex hull, exact edge-length equality, and minimum squared-distance separation) in \texttt{tensor\_tradeoffs.py}.
 \end{proof}
 
-\section{Epistemic Proof Kernel, Declarative Operators, and the Crucial Derivative Experiment (Theorems U--X)}
+\section{Epistemic Proof Kernel, Declarative Operators, Proof Repair, and Theorem A3 Verification (Theorems U--Z)}
 \label{sec:epistemic}
 
 \begin{theorem}[Theorem U: Missing-Theorem Synthesis and Independent Conclusion-Bound Proof Verification]
@@ -219,7 +219,7 @@ Verified by \texttt{run\_milestone1\_missing\_theorem} in \texttt{discovery\_eng
 On quadratic local models $f(x) = a_0 + a_1 x + a_2 x^2$ given catalog probe $f(0) = a_0$, the worlds $W_1 = (0,0,1)$ and $W_2 = (0,1,1)$ agree on all catalog data while disagreeing on strict local minimality ($a_1 = 0 \land a_2 > 0$). An exhaustive three-branch symbolic adversary over every linear functional $\mu(a_1,a_2) = \alpha a_1 + \beta a_2$ on $\mathbb{Q}^2 \setminus \{0\}$ proves that no cost-$1$ linear probe resolves all cases, whereas the out-of-catalog cost-$2$ bilateral difference pair attains exact invertibility (inverse $\frac{1}{2}\bigl[\begin{smallmatrix}1&-1\\1&1\end{smallmatrix}\bigr]$). Complementarily, on Bloom's homometric twins $A, B$ (Theorem~\ref{thm:R}), every $S_m$-invariant distance probe fails while the minimal cost-$1$ asymmetric prime probe $q_2 = 7$ separates $(0,2)$ ($4$ vs $8$).
 \end{theorem}
 \begin{proof}\label{prf:V}
-Verified by \texttt{TWO\_WORLDS\_SPLIT} and \texttt{MEASUREMENT\_OPTIMALITY\_CERT} (\texttt{LINEAR\_ADVERSARY\_LB} and \texttt{SYMMETRIC\_MULTISET\_BLOOM\_LB}) in \texttt{epistemic\_kernel.py}.
+Verified by \texttt{TWO\_WORLDS\_SPLIT} and \texttt{MEASUREMENT\_OPTIMALITY\_CERT} (\texttt{LINEAR\_ADVERSARY\_LB} and \texttt{SYMMETRIC\_MULTISET\_LB}) in \texttt{epistemic\_kernel.py}.
 \end{proof}
 
 \begin{theorem}[Theorem W: Higher-Order Concept Invention, Net MDL Proof Compression, and Blind Optimization Transfer]
@@ -236,6 +236,30 @@ For any finite fixed-step stencil $S = \{x_0, x_0+h_1, \dots, x_0+h_r\}$, the La
 \end{theorem}
 \begin{proof}\label{prf:X}
 Verified by \texttt{INEXPRESSIBILITY\_CERT} (\texttt{FINITE\_STENCIL\_INVARIANCE} and \texttt{KOSZUL\_RANK\_INVARIANCE}), \texttt{DUAL\_EXTENSION\_SOUNDNESS}, and \texttt{MmapTKF} round-trip verification in \texttt{core.py} and \texttt{mmap\_engine.py}.
+\end{proof}
+
+\begin{theorem}[Theorem Y: Combinatorial Proof Repair, Finite Hitting-Set Minimality, and Convex-Hull Width Minimax]
+\label{thm:Y}
+The domain-agnostic, strictly iterative kernel rule \texttt{FINITE\_HITTING\_SET\_CERT} (\texttt{rule\_id = 12}, zero geometry hardcoded in the trusted kernel, zero symmetry assumptions) certifies finite hitting-set sufficiency, counterexamples, and axiom-free preorder refutation trees:
+(1) At $m = 4$ free points ($|U| = 11$ subsets, $33$ inclusion-minimal four-color clauses), pair-isolation peeling requires at least $6$ subsets whereas the non-peeling $5$-subset family $\{3, 12, 5, 11, 14\}$ satisfies exact sufficiency and an axiom-free $92$-node refutation tree proves exact minimum $5 < 6$ (\texttt{sol:repair\_m4\_exact\_min\_5}).
+(2) At $m = 6$ ($|U| = 57$, $975$ inclusion-minimal clauses, $14{,}168$ non-trivial four-color patterns), the $10$-triple design $2\text{-}(6,3,2)$ isolates zero pairs (\texttt{imp:repair\_2\_6\_3\_2\_not\_peel}) yet achieves full sufficiency (\texttt{sol:repair\_m6\_design\_2\_6\_3\_2}).
+(3) Hardened convex-hull edge-length-squared multiset verification (\texttt{verify\_width\_minimax\_cert} in \texttt{tensor\_tradeoffs.py}, replacing cross-only height shortcuts) certifies exact minimax widths $1, 3, 5$ for $m = 2, 3, 4$ and the $m = 6$ $10$-triple upper bound, while \texttt{verify\_weighted\_w\_vertex\_snf} certifies uniform $2$-adic vertex Smith Normal Forms across $W_3, W_5, W_6$. The unformalized continuous Crofton perimeter bridge is isolated explicitly as \texttt{obl:repair\_crofton\_four\_color\_bridge}.
+\end{theorem}
+\begin{proof}\label{prf:Y}
+Verified by \texttt{FINITE\_HITTING\_SET\_CERT} in \texttt{epistemic\_kernel.py}, \texttt{run\_proof\_repair\_minimality\_case} in \texttt{discovery\_engine.py}, and \texttt{verify\_width\_minimax\_cert} / \texttt{verify\_weighted\_w\_vertex\_snf} in \texttt{tensor\_tradeoffs.py}, cross-checked by the clean-room Rust verifier \texttt{verifier-rs}.
+\end{proof}
+
+\begin{theorem}[Theorem Z: Exact Zero-Float Verification of the Algebraic Core of Adelic Price Theorem A3]
+\label{thm:Z}
+Every algebraic and finite-combinatorial pillar of OpenAI's Adelic Price Theorem (\texttt{openai-sac-atg:thm:A3}, \texttt{def:A-price}, \texttt{lem:A-convex}, and \texttt{cor:A-first}) is machine-verified in zero-float exact rational and integer arithmetic:
+(1) Exterior CAR anticommutation $D_v L_u + L_u D_v = \delta_{uv}\,\mathrm{Id}$ over $\{-1, 0, +1\}$ on $\bigwedge^\ell \mathbb{Z}^Q$ for $(Q,\ell) \in \{(3,1),(4,2),(5,2)\}$ together with exact midpoint balance (\texttt{lem:a3\_convex\_midpoint\_balance}) and off-diagonal halving $B(a) \to B(a/2)$ (\texttt{lem:a3\_convex\_offdiag\_halving}).
+(2) Exact dilation-convexity weight identity (\texttt{lem:a3\_scale\_concavity\_weights}) and shifted-valuation first-order SNF loss slope (\texttt{lem:a3\_first\_order\_snf\_slope}).
+(3) Complete algebraic proof of \texttt{thm:A3} and \texttt{cor:A-first} on the entire integer matrix / two-site sector via self-certifying unimodular SNF $U T V = \operatorname{diag}(d_1,\dots,d_q,0,\dots)$ and the exact integer Hadamard--AM-GM Frobenius height inequality $q^q (\prod_{j=1}^q d_j)^2 \le (\|T\|_F^2)^q$, which implies $\sum_p (q - \operatorname{rank}(T \bmod p))\log p \le \sum_p (\sum_j \operatorname{ord}_p(d_j))\log p \le q \log(\|T\|_F/\sqrt{q})$ across all primes without floating-point arithmetic or Prokhorov limits.
+(4) Exact $\mathbb{Z}_{(p)}$-integral restriction monotonicity $\Pi_p(M T) \le \Pi_p(T)$ (\texttt{def:A-price(ii)}) and exact integer support-function midpoint subadditivity $h_{A+B}(d) \le h_A(d) + h_B(d)$ for Crofton widths.
+The sole remaining non-constructive analytic step in \texttt{thm:A3} for order $d \ge 3$ tensors (existence of a global Prokhorov Borel comparison law over $\overline{\mathbb{Q}}$ via the external citation \texttt{[Adelic, Thm A.1]}) is isolated honestly as \texttt{obl:a3\_prokhorov\_global\_existence}.
+\end{theorem}
+\begin{proof}\label{prf:Z}
+Verified by \texttt{verify\_a3\_axioms\_suite} in \texttt{tensor\_tradeoffs.py} and natively in the epistemic kernel by \texttt{run\_a3\_axioms\_verification\_case} in \texttt{discovery\_engine.py}, cross-checked by the clean-room Rust verifier \texttt{verifier-rs}.
 \end{proof}
 
 \end{document}

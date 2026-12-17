@@ -5,7 +5,7 @@
 - **Zero executable surface:** no scripts, macros, reflection, XML/YAML, symlinks, or host paths; pure Python stdlib reference implementation (zero third-party runtime dependencies).
 - **Zero compression (1.0x):** no decompression bombs; compactness comes from omitting raw prose in the default `SEMANTIC_TENSOR` profile and exact dynamic $k$-bit packing on cold streams.
 - **Verify-before-parse and Lazy Verify-on-Touch:** 80-byte Merkle-authenticated header + 19-section TOC (`1,144 B`, fitting in one 4 KiB OS page) + per-section SHA-256 + strict 64-byte zero-fill alignment; `MmapTKF` verifies only touched sections.
-- **Self-extending epistemic kernel:** domain-agnostic, zero-float, zero-solver proof checker (`src/nagi_tkf/epistemic_kernel.py`) recording assumptions, acyclic `uses` DAGs, declarative `OPDF` operators, and conclusion-bound proof steps replayed from scratch on every decode.
+- **Self-extending epistemic kernel and clean-room Rust verifier:** domain-agnostic, zero-float, zero-solver proof checker (`src/nagi_tkf/epistemic_kernel.py`, zero `tensor_*.py` imports) recording assumptions, acyclic `uses` DAGs, declarative `OPDF` operators, and conclusion-bound proof steps across all 13 `STEP_RULE_LIST` rules replayed from scratch on every decode, cross-verified against an independent pure-`std` Rust verifier ([verifier-rs/](verifier-rs/), `#![forbid(unsafe_code)]`, zero external crates) built strictly from [SPEC-NAGI-TKF-v1.md](SPEC-NAGI-TKF-v1.md) and validated on the frozen [conformance/](conformance/) suite.
 - **Zero-copy `mmap` and `.ntkp` packs:** 64B-aligned SoA arrays map directly to `memoryview` / `np.frombuffer` / GPU SSBOs with 0 bytes copied; `.ntkp` packs documents on 4 KiB OS page boundaries for multi-process page sharing.
 
 Quickstart:
@@ -16,6 +16,10 @@ python tkf.py verify examples/nagi-tkf-discoveries.ntkf
 python tkf.py semantic-query examples/openai-sac-atg.ntkf witt --top 5
 python tkf.py mmap-cone examples/openai-sac-atg.ntkf thm:A3 --max-depth 3
 python -m unittest discover -s tests -v
+
+# Independent clean-room Rust verifier (pure std, zero external crates)
+cd verifier-rs && cargo test --release
+./target/release/nagi-tkf-verifier --conformance ../conformance/manifest.json
 ```
 
 License: PolyForm Noncommercial License 1.0.0 ([LICENSE.md](LICENSE.md)). Formal wire and epistemic specification: [SPEC-NAGI-TKF-v1.md](SPEC-NAGI-TKF-v1.md). Security model: [SECURITY.md](SECURITY.md).
@@ -30,7 +34,7 @@ Every file in `examples/` is a native 19-section `NAGI-TKF v1-rc1` (`SEMANTIC_TE
 |---|---:|---:|---:|---|
 | [examples/openai-sac-atg.ntkf](examples/openai-sac-atg.ntkf) | `572,492 B` | `865` / `2,573` | `2` / `0` / `1` | OpenAI 12,282-line adelic tensor geometry monograph (`100.0%` coverage, `0` unresolved refs, `EROL` roles; Apache-2.0, see [THIRD-PARTY.md](THIRD-PARTY.md)) |
 | [examples/nagi-npt-cqa.ntkf](examples/nagi-npt-cqa.ntkf) | `109,919 B` | `77` / `184` | `2` / `0` / `1` | NPT-CQA non-power-of-two conflict-free quantization paper (`100.0%` coverage, `EROL` roles) |
-| [examples/nagi-tkf-discoveries.ntkf](examples/nagi-tkf-discoveries.ntkf) | `220,894 B` | `62` / `155` | `80` / `3` / `114` | Full Theorems A-X compendium (`docs/NAGI-TKF-COMPENDIUM.tex` + `docs/EPISTEMIC-DISCOVERY-REPORT.md`), all 4 epistemic milestones, declarative operators, and Crucial Derivative Experiment proofs |
+| [examples/nagi-tkf-discoveries.ntkf](examples/nagi-tkf-discoveries.ntkf) | `293,694 B` | `66` / `165` | `90` / `3` / `123` | Full Theorems A-Z compendium (`docs/NAGI-TKF-COMPENDIUM.tex` + `docs/EPISTEMIC-DISCOVERY-REPORT.md`), all 4 epistemic milestones, declarative operators, Crucial Derivative Experiment, `FINITE_HITTING_SET_CERT` proof repair, and Theorem A3 algebraic core verification |
 
 ---
 
@@ -67,14 +71,15 @@ Measured zero-copy and scale benchmarks (RTX 4090 / Windows 11, 0 bytes copied):
 
 ---
 
-## Certified Research Program (Theorems A-X)
+## Certified Research Program (Theorems A-Z)
 
-All 24 certified theorems (Theorems A-T in multilinear tensor geometry and Theorems U-X in autonomous epistemic discovery) are backed by pure-stdlib, zero-float, zero-solver exact verifiers in `src/nagi_tkf/`, documented in human-readable Markdown/LaTeX, and sealed inside [examples/nagi-tkf-discoveries.ntkf](examples/nagi-tkf-discoveries.ntkf):
+All 26 certified theorems (Theorems A-T in multilinear tensor geometry, Theorems U-X in autonomous epistemic discovery, Theorem Y in combinatorial proof repair and convex-hull width minimax, and Theorem Z in exact zero-float verification of the algebraic core of Adelic Price Theorem A3) are backed by pure-stdlib, zero-float, zero-solver exact verifiers in `src/nagi_tkf/`, documented in human-readable Markdown/LaTeX, sealed inside [examples/nagi-tkf-discoveries.ntkf](examples/nagi-tkf-discoveries.ntkf), and cross-verified by the independent clean-room Rust verifier in [verifier-rs/](verifier-rs/):
 
 - **Knowledge Algebra (L2/L3/L4):** [docs/SPEC-KNOWLEDGE-ALGEBRA.md](docs/SPEC-KNOWLEDGE-ALGEBRA.md) (`algebra.py`, `algebra_bridge.py`, `tensor_knowledge_bridge.py`) - quantifier-scope minimax duality, Farkas/MMT operations, `TensorKnowledgeStore`, and automated L4 discovery loop (`run_l4_discovery_loop`).
-- **Multilinear Tensor Geometry (Theorems A-T):** [docs/TENSOR-GEOMETRY-DISCOVERIES.md](docs/TENSOR-GEOMETRY-DISCOVERIES.md) (`tensor_geometry.py`, `tensor_deformations.py`, `tensor_triangle.py`, `tensor_higher.py`, `tensor_knowledge_bridge.py`, `tensor_universal.py`, `tensor_tradeoffs.py`) - Koszul flattenings, characteristic jumps, peeling determinants, triangle rigidity, order-4 reshaped Koszul, $(1,\dots,1)$-border apolarity on universal metric tensors $U_n, V_n$, exact integer Smith Normal Form, complexity frontier, and pairwise-edge dichotomy. Note that $U_n$ and $V_n$ are universal metric-reconstruction tensors, not a binary knowledge serializer (optional companion tool requiring `mpmath >= 1.2`: [tools/metric_universal.py](tools/metric_universal.py)).
-- **Epistemic Discovery and the Crucial Derivative Experiment (Theorems U-X):** [docs/EPISTEMIC-DISCOVERY-REPORT.md](docs/EPISTEMIC-DISCOVERY-REPORT.md) (`epistemic_kernel.py`, `discovery_engine.py`, strictly isolated `hidden_eval_suite.py`, `crucial_experiment.py`) - missing-theorem synthesis, symbolic-adversary measurement optimality, de Bruijn higher-order concept invention (`op:c_e401448e`) with net MDL proof compression (`939` vs `1,176`, `-20.15%` after 100% upfront overhead), blind pre-reveal optimization transfer (`B=400`: `8->14/16`, `B=1000`: `11->16/16`, `B=6000`: `16/16` at `4.02x` fewer ops), and formal inexpressibility + sound algebraic extensions (`op:dual_ring_ext`, `op:border_apolarity_111`).
-- **Unified LaTeX Monograph:** [docs/NAGI-TKF-COMPENDIUM.tex](docs/NAGI-TKF-COMPENDIUM.tex) (Theorems A-X).
+- **Multilinear Tensor Geometry, Width Minimax, and Theorem A3 Algebraic Core (Theorems A-T, Y-Z):** [docs/TENSOR-GEOMETRY-DISCOVERIES.md](docs/TENSOR-GEOMETRY-DISCOVERIES.md) (`tensor_geometry.py`, `tensor_deformations.py`, `tensor_triangle.py`, `tensor_higher.py`, `tensor_knowledge_bridge.py`, `tensor_universal.py`, `tensor_tradeoffs.py`) - Koszul flattenings, characteristic jumps, peeling determinants, triangle rigidity, order-4 reshaped Koszul, $(1,\dots,1)$-border apolarity on universal metric tensors $U_n, V_n$, exact integer Smith Normal Form, complexity frontier, pairwise-edge dichotomy, hardened convex-hull subset-width minimax (`m=2,3,4` exact + `m=6` `2-(6,3,2)` design), weighted `W_n` vertex SNF, and zero-float algebraic verification of `def:A-price`/`thm:A3`/`lem:A-convex`/`cor:A-first` (CAR exterior identity, integer Hadamard-AM-GM matrix adelic height, $p$-adic restriction monotonicity, and Crofton support-width convexity). Note that $U_n$ and $V_n$ are universal metric-reconstruction tensors, not a binary knowledge serializer (optional companion tool requiring `mpmath >= 1.2`: [tools/metric_universal.py](tools/metric_universal.py)).
+- **Epistemic Discovery, Proof Repair, Theorem A3 Lemmas, and the Crucial Derivative Experiment (Theorems U-Z):** [docs/EPISTEMIC-DISCOVERY-REPORT.md](docs/EPISTEMIC-DISCOVERY-REPORT.md) (`epistemic_kernel.py`, `discovery_engine.py`, strictly isolated `hidden_eval_suite.py`, `crucial_experiment.py`) - missing-theorem synthesis, symbolic-adversary measurement optimality, de Bruijn higher-order concept invention (`op:c_e401448e`) with net MDL proof compression (`939` vs `1,176`, `-20.15%` after 100% upfront overhead), blind pre-reveal optimization transfer (`B=400`: `8->14/16`, `B=1000`: `11->16/16`, `B=6000`: `16/16` at `4.02x` fewer ops), formal inexpressibility + sound algebraic extensions (`op:dual_ring_ext`, `op:border_apolarity_111`), symmetry-free `FINITE_HITTING_SET_CERT` proof repair (`m=4` exact minimum `5 < 6`, `m=6` `2-(6,3,2)` design, explicit `obl:repair_crofton_four_color_bridge`), and native Theorem A3 `POLY_EQ`/`LIMIT_EVAL` lemmas with explicit `obl:a3_prokhorov_global_existence`.
+- **Conformance Suite and Clean-Room Rust Verifier:** [conformance/](conformance/) (`2` valid `.ntkf` covering all 13 rules, `1` valid `.ntkp`, `22` hostile invalid vectors, `3` bundled monographs in `conformance/manifest.json`) and [verifier-rs/](verifier-rs/) (zero-dependency pure-`std` Rust verifier built strictly from [SPEC-NAGI-TKF-v1.md](SPEC-NAGI-TKF-v1.md)).
+- **Unified LaTeX Monograph:** [docs/NAGI-TKF-COMPENDIUM.tex](docs/NAGI-TKF-COMPENDIUM.tex) (Theorems A-Z).
 
 ```bash
 python tkf.py algebra-edges examples/openai-sac-atg.ntkf --target thm:A3

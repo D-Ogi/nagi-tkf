@@ -4,7 +4,7 @@
 
 Can knowledge be encoded in NAGI-TKF so that a system independently recognizes what is missing, invents a needed concept or algebraic operation, and proves - under an independent verifier and identical compute budgets - that the invention solves previously unseen problems?
 
-Every proof, operator definition, assumption, dependency (`uses`), and reasoning step in this report is stored natively inside the 19-section `NAGI-TKF v1-rc1` binary container `examples/nagi-tkf-discoveries.ntkf` (`80` `KOBJ`s, `3` `OPDF`s, `114` `CERT` steps; inspect exact byte size and root Merkle digest with `python tkf.py verify examples/nagi-tkf-discoveries.ntkf`) and independently re-verified from scratch by `src/nagi_tkf/epistemic_kernel.py` (pure Python stdlib, zero floats, zero solver in verification).
+Every proof, operator definition, assumption, dependency (`uses`), and reasoning step in this report is stored natively inside the 19-section `NAGI-TKF v1-rc1` binary container `examples/nagi-tkf-discoveries.ntkf` (`90` `KOBJ`s, `3` `OPDF`s, `123` `CERT` steps; inspect exact byte size and root Merkle digest with `python tkf.py verify examples/nagi-tkf-discoveries.ntkf`) and independently re-verified from scratch by `src/nagi_tkf/epistemic_kernel.py` (pure Python stdlib, zero floats, zero `tensor_*.py` imports, zero solver in verification) as well as by the clean-room Rust verifier `verifier-rs` built strictly from `SPEC-NAGI-TKF-v1.md`.
 
 ---
 
@@ -58,7 +58,30 @@ Evaluating MDL proof length on a separate hidden suite of **12 unseen functions*
 
 - **Finite-stencil inexpressibility (`imp:m4_pointwise_inexpressible`, `imp:m4_finite_stencil_inexpressible`):** proves via constructive Lagrange-vanishing witnesses $f_2(x) = (x - x_0)\prod_{j=1}^r (x - (x_0 + h_j))$ vs $f_1(x) = 0$ that neither pointwise rational algebra $\mathcal{A}_0$ (`r = 0`) nor fixed 5-point finite-difference algebra $\mathcal{A}_1$ ($S = \{-2,-1,0,1,2\}$) can express exact infinitesimal local rate (both agree identically on $S$, yet have slopes `0` vs `4`).
 - **Dual-number ring extension (`op:dual_ring_ext`):** defines $\mathbb{Q}(\text{vars})[\varepsilon]/(\varepsilon^2)$ as an `ALGEBRA_EXTENSION` `OPDF`, proves soundness inductively across all 7 ring generators (`const, var, add, sub, mul, div, pow`) via `DUAL_EXTENSION_SOUNDNESS`, and directly solves high-degree rational tasks (`sol:m4_lagrange_witness`, `sol:m4_high_degree_rational`).
-- **Tensor Koszul inexpressibility and border apolarity extension (`imp:m4_koszul_blind_cw4_v3`, `op:border_apolarity_111`):** proves across all 6 ordered mode pairs that Koszul $K_1$/$K_2$ on $V_3$ yield at most lower bound `6 <= ub(CW_4) = 6`, extends the algebra with declarative `op:border_apolarity_111` (`7 > 6`), and resolves $CW_4 \not\trianglerighteq V_3$.
+- **Tensor Koszul inexpressibility and border apolarity extension (`imp:m4_koszul_blind_cw4_v3`, `op:border_apolarity_111`):** proves across all 6 ordered mode pairs from explicit self-contained sparse tensor and border-CP witnesses (zero external module imports in the trusted kernel) that Koszul $K_1$/$K_2$ on $V_3$ yield at most lower bound `6 <= ub(CW_4) = 6`, extends the algebra with declarative `op:border_apolarity_111` (`7 > 6`), and resolves $CW_4 \not\trianglerighteq V_3$.
+
+### Proof Repair and Exact Combinatorial Minimality (`FINITE_HITTING_SET_CERT`)
+
+Using the domain-agnostic, strictly iterative `FINITE_HITTING_SET_CERT` kernel rule (zero geometry hardcoded in the kernel, zero unverified symmetry axioms), the container separates unformalized continuous obligations from machine-checked finite optimality:
+
+- **Honest geometric obligation (`obl:repair_crofton_four_color_bridge`):** explicitly records the unformalized continuous Crofton perimeter reduction linking distinct planar placements to finite four-color hitting-set clauses.
+- **Baseline obstruction and counterexample (`imp:repair_peel_m4_requires_6`, `imp:repair_2_6_3_2_not_peel`):** certifies via `UNSAT_REFUTATION_TREE` that pair-isolation peeling requires `>= 6` subsets on `m = 4`, and via `COUNTEREXAMPLE` that the 10-triple `2-(6,3,2)` design isolates zero pairs on `m = 6`.
+- **Exact combinatorial repair and minimality (`sol:repair_m4_exact_min_5`, `sol:repair_m6_design_2_6_3_2`):** certifies BOTH `SUFFICIENCY` (5 subsets over `|U| = 11`, all 33 minimal clauses) AND axiom-free `UNSAT_REFUTATION_TREE` (`max_size = 4`, 92 nodes) proving exact optimum `5 < 6` at `m = 4`, plus `SUFFICIENCY` of the 10-triple `2-(6,3,2)` design over all 975 inclusion-minimal four-color clauses on `|U| = 57` at `m = 6`.
+
+### Verification of Adelic Price Theorem A3 (`openai-sac-atg:thm:A3`)
+
+In the upstream OpenAI monograph (`examples/openai-sac-atg.ntkf`), the Lean scope note explicitly formalized only Beal's conjecture / FLT and left `thm:A3` unverified, because the general order $d \ge 3$ proof of `thm:A3` invokes an external unpublished theorem (`[Adelic, Thm A.1]`) plus non-constructive weak sequential compactness (Prokhorov's theorem) over $\overline{\mathbb{Q}}$. Rather than treating the entire `thm:A3` stack as an opaque axiom, NAGI-TKF splits it into machine-verified exact algebra and one explicit analytic obligation:
+
+- **Native epistemic kernel lemmas (`KOBJ`/`CERT`, verified by both Python and clean-room Rust):**
+  - `lem:a3_convex_midpoint_balance` (`POLY_EQ`): exact midpoint-balancing identity of `lem:A-convex`.
+  - `lem:a3_convex_offdiag_halving` (`POLY_EQ`): exact off-diagonal halving recurrence $B(a) \to B(a/2)$ of `lem:A-convex`.
+  - `lem:a3_scale_concavity_weights` (`POLY_EQ`): exact dilation-convexity rational weight identity of `cor:A-first`.
+  - `lem:a3_first_order_snf_slope` (`LIMIT_EVAL`): exact shifted-valuation first-order SNF loss slope of `cor:A-first`.
+- **Zero-float integer/rational suite (`verify_a3_axioms_suite` in `src/nagi_tkf/tensor_tradeoffs.py`):**
+  - Exact exterior CAR identity $D_v L_u + L_u D_v = \delta_{uv}\,\mathrm{Id}$ over $\{-1,0,+1\}$ on $\bigwedge^\ell \mathbb{Z}^Q$ for $(Q,\ell) \in \{(3,1),(4,2),(5,2)\}$.
+  - Complete exact proof of `thm:A3` / `cor:A-first` on the entire integer matrix (two-site) sector via self-certifying unimodular SNF + exact integer Hadamard-AM-GM Frobenius height inequality $q^q (\prod_{j=1}^q d_j)^2 \le (\|T\|_F^2)^q$ + prime-by-prime rank-drop verification (zero floats, zero Prokhorov).
+  - Exact $\mathbb{Z}_{(p)}$-integral restriction monotonicity $\Pi_p(M T) \le \Pi_p(T)$ (`def:A-price(ii)`) and exact integer Crofton support-function midpoint subadditivity $h_{A+B}(d) \le h_A(d) + h_B(d)$.
+- **Explicit open analytic obligation (`obl:a3_prokhorov_global_existence`):** isolates the sole non-constructive analytic step (global Prokhorov Borel measure existence over $\overline{\mathbb{Q}}$ for general order $d \ge 3$ tensors citing `[Adelic, Thm A.1]`) so no unverified axiom is ever silently assumed.
 
 ---
 

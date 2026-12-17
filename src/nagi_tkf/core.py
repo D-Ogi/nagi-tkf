@@ -101,7 +101,7 @@ MAX_CERTS = 4_096
 MAX_EPISTEMIC_BLOB_BYTES = 4 * 1024 * 1024
 
 # ---- Artifact Name Hygiene ----
-_SAFE_ART_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_SAFE_ART_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}\Z")
 
 # Trojan Source / Bidi override control codepoints forbidden in SYMT
 _FORBIDDEN_BIDI_CPS = frozenset({
@@ -268,6 +268,7 @@ STEP_RULE_LIST: Tuple[str, ...] = (
     "INEXPRESSIBILITY_CERT",
     "DUAL_EXTENSION_SOUNDNESS",
     "TENSOR_NON_DEGEN_BRIDGE",
+    "FINITE_HITTING_SET_CERT",
 )
 STEP_RULE_ENUM: Dict[str, int] = {k: i for i, k in enumerate(STEP_RULE_LIST)}
 
@@ -1205,6 +1206,12 @@ def _canonical_json_decode(raw: bytes, ctx: str) -> Any:
     def _reject_float(s: str) -> Any:
         raise TKFSecurityError(f"{ctx}: floating-point literal forbidden in epistemic section: {s!r}")
 
+    def _parse_bounded_int(s: str) -> int:
+        digits = s[1:] if s.startswith("-") else s
+        if len(digits) > ek.MAX_JSON_INT_DIGITS:
+            raise TKFSecurityError(f"{ctx}: JSON integer exceeds {ek.MAX_JSON_INT_DIGITS} digits")
+        return int(s)
+
     def _reject_dup_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
         for k, v in pairs:
@@ -1216,6 +1223,7 @@ def _canonical_json_decode(raw: bytes, ctx: str) -> Any:
     try:
         obj = json.loads(
             text,
+            parse_int=_parse_bounded_int,
             parse_float=_reject_float,
             parse_constant=_reject_float,
             object_pairs_hook=_reject_dup_keys,
@@ -1540,13 +1548,16 @@ def _decode_epistemic_sections(
             full_raw["operator_def"] = opdf_by_kobj[i]
         try:
             rec = ek.KnowledgeRecord.from_dict(full_raw)
+            rec_mdl = rec.mdl_cost()
+            rec_struct_sha = bytes.fromhex(rec.structural_sha256())
+            rec_full_sha = bytes.fromhex(rec.record_sha256())
         except ek.EpistemicSecurityError as exc:
             raise TKFSecurityError(f"KOBJ[{i}] invalid KnowledgeRecord: {exc}") from exc
         if (
             RECORD_KIND_ENUM[rec.kind] != kind_id
-            or rec.mdl_cost() != mdl_c
-            or bytes.fromhex(rec.structural_sha256()) != struct_sha
-            or bytes.fromhex(rec.record_sha256()) != rec_sha
+            or rec_mdl != mdl_c
+            or rec_struct_sha != struct_sha
+            or rec_full_sha != rec_sha
         ):
             raise TKFSecurityError(f"KOBJ[{i}] header/digest mismatch with reconstructed KnowledgeRecord")
         records.append(rec)

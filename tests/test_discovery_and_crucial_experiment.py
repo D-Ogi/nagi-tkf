@@ -139,6 +139,21 @@ class TestFourMilestonesAndCrucialExperiment(unittest.TestCase):
         self.assertEqual(len(m4["inexpressibility_proofs"]), 3)
         self.assertEqual(m4["new_algebra_extensions"], ["op:dual_ring_ext", "op:border_apolarity_111"])
 
+    def test_proof_repair_and_hitting_set_minimality(self) -> None:
+        rep = de.run_proof_repair_minimality_case()
+        self.assertTrue(rep["verified"])
+        self.assertEqual(rep["m4_exact_min"], 5)
+        self.assertGreater(rep["m4_refutation_nodes"], 0)
+        self.assertLessEqual(rep["m4_refutation_nodes"], 128)
+        self.assertEqual(rep["m6_design_size"], 10)
+        self.assertEqual(rep["m6_minimal_clauses"], 975)
+
+    def test_a3_axioms_epistemic_verification(self) -> None:
+        a3 = de.run_a3_axioms_verification_case()
+        self.assertTrue(a3["verified"])
+        self.assertEqual(len(a3["verified_lemmas"]), 4)
+        self.assertEqual(a3["open_obligations"], ["obl:a3_prokhorov_global_existence"])
+
     def test_crucial_experiment_end_to_end_budget_advantage(self) -> None:
         base_path = REPO_ROOT / "examples" / "nagi-tkf-discoveries.ntkf"
         res = ce.run_full_epistemic_suite(base_path, out_path=None)

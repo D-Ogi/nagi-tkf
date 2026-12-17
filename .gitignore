@@ -7,3 +7,4 @@ build/
 .mypy_cache/
 .DS_Store
 Thumbs.db
+verifier-rs/target/

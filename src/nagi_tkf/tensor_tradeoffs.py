@@ -36,15 +36,22 @@ import itertools
 import math
 import pathlib
 from fractions import Fraction
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import algebra as alg
+from . import tensor_geometry as tg
 from . import tensor_universal as tu
 
 MAX_PARTITION_B = 4096
 MAX_SNF_DIM = 32
 MAX_SHARPNESS_N = 8
 MAX_GRAPH_N = 32
+MAX_WEIGHTED_W_N = 7
+MAX_WIDTH_M = 6
+MAX_WIDTH_PROOF_NODES = 10_000
+MAX_CAR_Q = 6
+MAX_SUPPORT_DIRS = 256
+MAX_SNF_INTERMEDIATE_BITS = 65_536
 
 
 MAX_DECIMAL_FORMAT_BITS = 14000
@@ -71,9 +78,12 @@ def _require_int(
     *,
     min_val: Optional[int] = None,
     max_val: Optional[int] = None,
+    max_bits: Optional[int] = alg.MAX_RATIONAL_BITS,
 ) -> int:
     if type(value) is not int:
         raise alg.AlgebraSecurityError(f"{label} must be an exact int (not bool/float)")
+    if max_bits is not None and value.bit_length() > max_bits:
+        raise alg.AlgebraSecurityError(f"{label} bit-length exceeds {max_bits}")
     if min_val is not None and value < min_val:
         raise alg.AlgebraSecurityError(f"{label} must be >= {min_val}, got {value}")
     if max_val is not None and value > max_val:
@@ -215,16 +225,28 @@ def exact_snf_int(matrix: Sequence[Sequence[object]]) -> Tuple[Tuple[int, ...], 
     def add_row_mul(dst: int, src: int, q: int) -> None:
         if q == 0:
             return
-        A[dst] = [A[dst][j] + q * A[src][j] for j in range(n)]
-        U[dst] = [U[dst][j] + q * U[src][j] for j in range(m)]
+        new_a = [A[dst][j] + q * A[src][j] for j in range(n)]
+        new_u = [U[dst][j] + q * U[src][j] for j in range(m)]
+        if any(x.bit_length() > MAX_SNF_INTERMEDIATE_BITS for x in new_a) or any(
+            x.bit_length() > MAX_SNF_INTERMEDIATE_BITS for x in new_u
+        ):
+            raise alg.AlgebraSecurityError(f"SNF intermediate row bit-length exceeds {MAX_SNF_INTERMEDIATE_BITS}")
+        A[dst] = new_a
+        U[dst] = new_u
 
     def add_col_mul(dst: int, src: int, q: int) -> None:
         if q == 0:
             return
         for i in range(m):
-            A[i][dst] += q * A[i][src]
+            nv = A[i][dst] + q * A[i][src]
+            if nv.bit_length() > MAX_SNF_INTERMEDIATE_BITS:
+                raise alg.AlgebraSecurityError(f"SNF intermediate col bit-length exceeds {MAX_SNF_INTERMEDIATE_BITS}")
+            A[i][dst] = nv
         for i in range(n):
-            V[i][dst] += q * V[i][src]
+            nv = V[i][dst] + q * V[i][src]
+            if nv.bit_length() > MAX_SNF_INTERMEDIATE_BITS:
+                raise alg.AlgebraSecurityError(f"SNF intermediate V bit-length exceeds {MAX_SNF_INTERMEDIATE_BITS}")
+            V[i][dst] = nv
 
     limit = min(m, n)
     rank = 0
@@ -662,6 +684,585 @@ def verify_generic_trilateration_cert(points: Sequence[Sequence[object]]) -> dic
     }
 
 
+def _v2_int(x: int) -> int:
+    """Exact 2-adic valuation v_2(x) for nonzero integer x."""
+    ax = abs(x)
+    return (ax & -ax).bit_length() - 1
+
+
+def verify_weighted_w_vertex_snf(weights: Sequence[object]) -> dict:
+    """Certify identical 2-adic SNF (a, b) across all 2^(n-2) hypercube vertices of weighted W_n (Theorem S).
+
+    Given n >= 3 nonzero integer weights c_0, ..., c_{n-1} on the weighted W-state tensor
+    sum_i c_i e_{0,...,1_i,...,0}, places the two minimum-v_2 axes at 0 and 1 and checks every
+    vertex of {0, 1}^{n-2} via self-certifying `exact_snf_int`, proving every cut has rank 2
+    with invariant-factor 2-adic valuations strictly equal to (a, b).
+    """
+    if not isinstance(weights, (list, tuple)) or not (3 <= len(weights) <= MAX_WEIGHTED_W_N):
+        raise alg.AlgebraSecurityError(f"weights must be a sequence of length 3..{MAX_WEIGHTED_W_N}")
+    n = len(weights)
+    ws = [_require_int(w, f"weights[{i}]") for i, w in enumerate(weights)]
+    if any(w == 0 for w in ws):
+        raise alg.AlgebraSecurityError("weighted W_n weights must all be nonzero")
+    if any(w.bit_length() > alg.MAX_RATIONAL_BITS for w in ws):
+        raise alg.AlgebraSecurityError("weighted W_n weight exceeds bit-length cap")
+
+    order_by_v2 = sorted(range(n), key=lambda i: (_v2_int(ws[i]), i))
+    ax0, ax1 = order_by_v2[0], order_by_v2[1]
+    free_axes = order_by_v2[2:]
+    exp_v2 = (_v2_int(ws[ax0]), _v2_int(ws[ax1]))
+
+    vertices_checked = 0
+    for mask in range(1 << (n - 2)):
+        s0 = [ax0] + [free_axes[k] for k in range(n - 2) if not ((mask >> k) & 1)]
+        s1 = [ax1] + [free_axes[k] for k in range(n - 2) if ((mask >> k) & 1)]
+        # Cut flattening matrix between side S_0 and side S_1:
+        # row 0 = e_{0..0} on S_0 paired with e_{1_j} on S_1; col 0 = e_{0..0} on S_1 paired with e_{1_i} on S_0.
+        mat = [[0] * (len(s1) + 1) for _ in range(len(s0) + 1)]
+        for i, idx0 in enumerate(s0, 1):
+            mat[i][0] = ws[idx0]
+        for j, idx1 in enumerate(s1, 1):
+            mat[0][j] = ws[idx1]
+        diag, _, _ = exact_snf_int(mat)
+        if len(diag) != 2:
+            raise alg.AlgebraSecurityError(f"Unexpected rank {len(diag)} != 2 at vertex mask {mask}")
+        got_v2 = (_v2_int(diag[0]), _v2_int(diag[1]))
+        if got_v2 != exp_v2:
+            raise alg.AlgebraSecurityError(f"2-adic SNF mismatch at vertex {mask}: {got_v2} != {exp_v2}")
+        vertices_checked += 1
+
+    return {
+        "n": n,
+        "anchor_axes": [ax0, ax1],
+        "expected_v2_pair": list(exp_v2),
+        "vertices_checked": vertices_checked,
+        "all_vertices_identical_v2_snf": True,
+    }
+
+
+def _exact_hull_edge_sq_multiset(points: Sequence[Tuple[int, int]]) -> Tuple[int, ...]:
+    """Exact sorted multiset of squared boundary edge lengths of conv(points).
+
+    Identical multisets rigorously imply identical exact Euclidean perimeter 2*w(points)
+    for arbitrary integer planar placements (zero cross-only shortcuts).
+    """
+    hull = _exact_convex_hull_vertices(points)
+    k = len(hull)
+    if k <= 1:
+        return ()
+    edges_sq: List[int] = []
+    for i in range(k):
+        a = hull[i]
+        b = hull[(i + 1) % k]
+        dx = a[0] - b[0]
+        dy = a[1] - b[1]
+        edges_sq.append(dx * dx + dy * dy)
+    edges_sq.sort()
+    return tuple(edges_sq)
+
+
+def _iter_set_bits(mask: int) -> List[int]:
+    out: List[int] = []
+    while mask:
+        lsb = mask & -mask
+        out.append(lsb.bit_length() - 1)
+        mask ^= lsb
+    return out
+
+
+def verify_width_minimax_cert(cert: Mapping[str, Any], *, verify_min_tree: bool = True) -> dict:
+    """Hardened, strictly iterative, zero-solver verifier for distinct-point subset-width minimax (Theorem T).
+
+    Validates:
+      1. Upper bound: every non-trivial 4-color pattern on m free points (2 <= m <= 6) is
+         separated by at least one subset in `rows`.
+      2. Lower bound (when `verify_min_tree=True`, capped at MAX_WIDTH_PROOF_NODES = 10_000):
+         each integer witness code builds two strictly distinct planar integer placements with
+         distinct labeled distance matrices (non-congruent labeled placements) sharing all
+         anchor-to-free distances; separating subsets are determined rigorously via
+         `_exact_hull_edge_sq_multiset` (replacing cross-only height shortcuts);
+         preorder refutation tree (using exact S_m first-pair symmetry reduction; see
+         `FINITE_HITTING_SET_CERT` in `epistemic_kernel.py` for the symmetry-free kernel rule)
+         is checked iteratively with an explicit stack (zero recursion).
+    """
+    if not isinstance(cert, Mapping):
+        raise alg.AlgebraSecurityError("width_minimax_cert must be a mapping")
+    allowed_keys = {"schema", "m", "rows", "proof"}
+    if set(cert.keys()) != allowed_keys:
+        raise alg.AlgebraSecurityError(f"width_minimax_cert invalid keys: {sorted(cert.keys())}")
+    if cert["schema"] != "ntkf-width-proof-1":
+        raise alg.AlgebraSecurityError(f"Unsupported width cert schema: {cert['schema']!r}")
+
+    m = _require_int(cert["m"], "m", min_val=2, max_val=MAX_WIDTH_M)
+    raw_rows = cert["rows"]
+    raw_proof = cert["proof"]
+    if type(raw_rows) is not list or type(raw_proof) is not list:
+        raise alg.AlgebraSecurityError("rows and proof must be lists")
+
+    universe = [s for s in range(1, 1 << m) if s.bit_count() >= 2]
+    u_index = {s: idx for idx, s in enumerate(universe)}
+    if not raw_rows or len(raw_rows) > len(universe):
+        raise alg.AlgebraSecurityError("rows must be a non-empty bounded subset of U")
+    seen_rows = set()
+    rows: List[int] = []
+    for idx, r in enumerate(raw_rows):
+        rv = _require_int(r, f"rows[{idx}]", min_val=1, max_val=(1 << m) - 1)
+        if rv not in u_index or rv in seen_rows:
+            raise alg.AlgebraSecurityError(f"rows[{idx}]={rv} invalid or duplicate subset mask")
+        seen_rows.add(rv)
+        rows.append(rv)
+
+    # 1. Iterative four-color upper-bound verification across all 5^m patterns
+    decoded_rows = [tuple(_iter_set_bits(r)) for r in rows]
+    patterns_checked = 0
+    for pattern in itertools.product(range(5), repeat=m):
+        p_set = set(pattern)
+        if not (p_set & {1, 2}) or not (p_set & {3, 4}):
+            continue
+        patterns_checked += 1
+        hit = False
+        for subset_bits in decoded_rows:
+            colors = {pattern[i] for i in subset_bits}
+            if len(colors & {1, 2}) == 1 and len(colors & {3, 4}) == 1:
+                hit = True
+                break
+        if not hit:
+            raise alg.AlgebraSecurityError(f"rows failed to separate four-color pattern {pattern}")
+
+    pair_isolated_count = sum(1 for r in rows if r.bit_count() == 2)
+    if not verify_min_tree:
+        if len(raw_proof) != 0:
+            raise alg.AlgebraSecurityError("proof must be empty when verify_min_tree=False")
+        return {
+            "m": m,
+            "n": m + 2,
+            "widths_count": len(rows),
+            "pair_isolated_count": pair_isolated_count,
+            "patterns_checked": patterns_checked,
+            "min_tree_verified": False,
+            "proof_nodes": 0,
+            "counterexamples_checked": 0,
+            "verified": True,
+        }
+
+    if not raw_proof or len(raw_proof) > MAX_WIDTH_PROOF_NODES:
+        raise alg.AlgebraSecurityError(
+            f"proof length {len(raw_proof)} outside 1..{MAX_WIDTH_PROOF_NODES}"
+        )
+
+    mask_m = (1 << m) - 1
+    max_code = (1 << (3 * m)) - 1
+    sep_cache: Dict[int, int] = {}
+
+    def _dist_sq(p: Tuple[int, int], q: Tuple[int, int]) -> int:
+        dx = p[0] - q[0]
+        dy = p[1] - q[1]
+        return dx * dx + dy * dy
+
+    def _separating_clause(code: int) -> int:
+        cached = sep_cache.get(code)
+        if cached is not None:
+            return cached
+        f = code & mask_m
+        x = (code >> m) & mask_m
+        y = code >> (2 * m)
+        if not (1 <= f.bit_count() <= 2) or (x | y) == 0 or (f & x) or (f & y) or (x & y):
+            raise alg.AlgebraSecurityError(f"Invalid witness color masks in code {code}")
+        z = [0] * m
+        for pos, j in enumerate(_iter_set_bits(f)):
+            z[j] = 1 if (pos % 2 == 0) else -1
+        for j in _iter_set_bits(x):
+            z[j] = j + 2
+        for j in _iter_set_bits(y):
+            z[j] = -(j + 2)
+
+        pts_a: Tuple[Tuple[int, int], ...] = ((-m - 1, 0), (m + 1, 0)) + tuple(
+            (0, h) if h else (j + 1, 0) for j, h in enumerate(z)
+        )
+        pts_b: Tuple[Tuple[int, int], ...] = ((-m - 1, 0), (m + 1, 0)) + tuple(
+            (0, -h if ((f >> j) & 1) else h) if h else (j + 1, 0) for j, h in enumerate(z)
+        )
+        if len(set(pts_a)) != m + 2 or len(set(pts_b)) != m + 2:
+            raise alg.AlgebraSecurityError("Witness points are not pairwise distinct")
+        key_a = tuple(_dist_sq(pts_a[i], pts_a[j]) for i in range(m + 2) for j in range(i + 1, m + 2))
+        key_b = tuple(_dist_sq(pts_b[i], pts_b[j]) for i in range(m + 2) for j in range(i + 1, m + 2))
+        if key_a == key_b:
+            raise alg.AlgebraSecurityError("Witness configurations have identical labeled distance matrices")
+        for anc in (0, 1):
+            for j in range(2, m + 2):
+                if _dist_sq(pts_a[anc], pts_a[j]) != _dist_sq(pts_b[anc], pts_b[j]):
+                    raise alg.AlgebraSecurityError("Witness altered anchor-to-free baseline distance")
+
+        # Exact integer convex-hull edge-length-squared multiset comparison (arbitrary integer geometry)
+        clause = 0
+        for u_idx, s_mask in enumerate(universe):
+            sub_a = [pts_a[0], pts_a[1]] + [pts_a[j + 2] for j in _iter_set_bits(s_mask)]
+            sub_b = [pts_b[0], pts_b[1]] + [pts_b[j + 2] for j in _iter_set_bits(s_mask)]
+            if _exact_hull_edge_sq_multiset(sub_a) != _exact_hull_edge_sq_multiset(sub_b):
+                clause |= 1 << u_idx
+        sep_cache[code] = clause
+        return clause
+
+    # 2. Strictly iterative explicit-stack refutation-tree verifier (zero recursion!)
+    budget = len(rows) - 1
+    full_avail = (1 << len(universe)) - 1
+    init_tasks: List[Tuple[int, int, int]] = []
+    if budget < 2:
+        init_tasks.append((0, full_avail, budget))
+    else:
+        pair_types = sorted(
+            {
+                (a.bit_count(), b.bit_count(), (a & b).bit_count())
+                for a in universe
+                for b in universe
+                if a != b and a.bit_count() <= b.bit_count()
+            }
+        )
+        for p_sz, q_sz, r_sz in pair_types:
+            a_mask = (1 << p_sz) - 1
+            b_mask = ((1 << r_sz) - 1) | (((1 << (q_sz - r_sz)) - 1) << p_sz)
+            chosen_init = (1 << u_index[a_mask]) | (1 << u_index[b_mask])
+            avail_init = sum(1 << j for j, s in enumerate(universe) if s.bit_count() >= q_sz)
+            init_tasks.append((chosen_init, avail_init & ~chosen_init, budget - 2))
+
+    cursor = 0
+    n_proof = len(raw_proof)
+    stack: List[Tuple[int, int, int]] = list(reversed(init_tasks))
+    while stack:
+        chosen, avail, slots = stack.pop()
+        if cursor >= n_proof:
+            raise alg.AlgebraSecurityError("Width refutation proof truncated before exhausting branches")
+        code = _require_int(raw_proof[cursor], f"proof[{cursor}]", min_val=0, max_val=max_code)
+        cursor += 1
+        clause = _separating_clause(code)
+        if chosen & clause:
+            raise alg.AlgebraSecurityError(f"proof[{cursor - 1}]: chosen subsets already separate witness")
+        if slots > 0:
+            choices = clause & avail
+            children: List[Tuple[int, int, int]] = []
+            cur_avail = avail
+            while choices:
+                bit = choices & -choices
+                choices -= bit
+                cur_avail &= ~bit
+                children.append((chosen | bit, cur_avail, slots - 1))
+            for ch in reversed(children):
+                stack.append(ch)
+
+    if cursor != n_proof:
+        raise alg.AlgebraSecurityError(f"Width refutation proof has {n_proof - cursor} trailing unused nodes")
+
+    return {
+        "m": m,
+        "n": m + 2,
+        "minimum_widths": len(rows),
+        "pair_isolated_count": pair_isolated_count,
+        "patterns_checked": patterns_checked,
+        "min_tree_verified": True,
+        "proof_nodes": cursor,
+        "counterexamples_checked": len(sep_cache),
+        "verified": True,
+    }
+
+
+# ---- Theorem A3 Algebraic Core Verification (def:A-price, thm:A3, lem:A-convex, cor:A-first) ----
+
+def verify_a3_car_exterior_identity(q_dim: int, l_deg: int) -> dict:
+    """Zero-float exact verification of the exterior CAR identity D_v L_u + L_u D_v = delta_{uv} Id
+    on Lambda^l(Z^Q) used in the proof of joint convexity (lem:A-convex, main.tex:893-918).
+
+    Verifies that every matrix entry of L_u and D_v lies in {-1, 0, +1} (Z-integral at all primes)
+    and that D_v L_u + L_u D_v == delta_{uv} I_{comb(Q, l)} holds identically for all Q^2 pairs (u, v).
+    """
+    Q = _require_int(q_dim, "q_dim", min_val=2, max_val=MAX_CAR_Q)
+    l = _require_int(l_deg, "l_deg", min_val=1, max_val=Q - 1)
+
+    basis_l = list(itertools.combinations(range(Q), l))
+    basis_lp1 = list(itertools.combinations(range(Q), l + 1))
+    basis_lm1 = list(itertools.combinations(range(Q), l - 1))
+    idx_l = {t: i for i, t in enumerate(basis_l)}
+    idx_lp1 = {t: i for i, t in enumerate(basis_lp1)}
+    idx_lm1 = {t: i for i, t in enumerate(basis_lm1)}
+    dim_l = len(basis_l)
+
+    def _build_L(src_basis: List[Tuple[int, ...]], dst_idx: Dict[Tuple[int, ...], int], u: int) -> List[List[int]]:
+        mat = [[0] * len(src_basis) for _ in range(len(dst_idx))]
+        for col, tup in enumerate(src_basis):
+            if u in tup:
+                continue
+            inv = sum(1 for x in tup if x < u)
+            sign = -1 if (inv & 1) else 1
+            merged = tuple(sorted(tup + (u,)))
+            mat[dst_idx[merged]][col] = sign
+        return mat
+
+    def _build_D(src_basis: List[Tuple[int, ...]], dst_idx: Dict[Tuple[int, ...], int], v: int) -> List[List[int]]:
+        mat = [[0] * len(src_basis) for _ in range(len(dst_idx))]
+        for col, tup in enumerate(src_basis):
+            if v not in tup:
+                continue
+            pos = tup.index(v)
+            sign = -1 if (pos & 1) else 1
+            reduced = tup[:pos] + tup[pos + 1 :]
+            mat[dst_idx[reduced]][col] = sign
+        return mat
+
+    L_up = [_build_L(basis_l, idx_lp1, u) for u in range(Q)]      # Lambda^l -> Lambda^{l+1}
+    D_down = [_build_D(basis_lp1, idx_l, v) for v in range(Q)]    # Lambda^{l+1} -> Lambda^l
+    D_prev = [_build_D(basis_l, idx_lm1, v) for v in range(Q)]    # Lambda^l -> Lambda^{l-1}
+    L_prev = [_build_L(basis_lm1, idx_l, u) for u in range(Q)]    # Lambda^{l-1} -> Lambda^l
+
+    for mats in (L_up, D_down, D_prev, L_prev):
+        for M in mats:
+            for row in M:
+                for val in row:
+                    if val not in (-1, 0, 1):
+                        raise alg.AlgebraSecurityError("Exterior operator entry outside {-1, 0, +1}")
+
+    for u in range(Q):
+        for v in range(Q):
+            t1 = _mat_mul_int(D_down[v], L_up[u])
+            t2 = _mat_mul_int(L_prev[u], D_prev[v])
+            for i in range(dim_l):
+                for j in range(dim_l):
+                    expected = 1 if (u == v and i == j) else 0
+                    if t1[i][j] + t2[i][j] != expected:
+                        raise alg.AlgebraSecurityError(
+                            f"CAR exterior identity failed at (u={u}, v={v}, i={i}, j={j})"
+                        )
+
+    return {
+        "Q": Q,
+        "l": l,
+        "dim_l": dim_l,
+        "dim_l_plus_1": len(basis_lp1),
+        "dim_l_minus_1": len(basis_lm1),
+        "pairs_verified": Q * Q,
+        "entries_strictly_in_pm1_0": True,
+        "verified": True,
+    }
+
+
+def _factor_small_primes(n: int) -> Dict[int, int]:
+    out: Dict[int, int] = {}
+    rem = n
+    d = 2
+    while d * d <= rem:
+        while rem % d == 0:
+            out[d] = out.get(d, 0) + 1
+            rem //= d
+        d = 3 if d == 2 else d + 2
+    if rem > 1:
+        out[rem] = out.get(rem, 0) + 1
+    return out
+
+
+def verify_a3_matrix_adelic_height(matrix: Sequence[Sequence[object]]) -> dict:
+    """Zero-float exact proof of thm:A3 and cor:A-first on any nonzero integer matrix T in Z^{m x n}.
+
+    Certifies:
+      1. Self-certifying unimodular SNF U * T * V == diag(d_1, ..., d_q, 0, ...) with |det U|=|det V|=1
+         (integral at every prime => def:A-price(ii) forces Pi(T) == Pi(diag(d_1,...,d_q)) and R = e^H = q).
+      2. Exact integer Hadamard-AM-GM Frobenius height inequality:
+             q^q * (prod_{j=1}^q d_j)^2 <= (||T||_F^2)^q,
+         which proves sum_p (q - rank(T mod p)) log p <= sum_p (sum_j ord_p(d_j)) log p <= q log ||T||_F
+         across all primes simultaneously without floats or Prokhorov limits.
+      3. When d_q <= 10^6, verifies exact prime-by-prime rank drop q - rank_{F_p}(T mod p) == #{j : p | d_j}
+         <= sum_j ord_p(d_j) across every prime dividing d_q.
+    """
+    diag, _, _ = exact_snf_int(matrix)
+    q = len(diag)
+    if q == 0:
+        raise alg.AlgebraSecurityError("verify_a3_matrix_adelic_height requires a nonzero matrix (rank >= 1)")
+
+    frob_sq = 0
+    int_mat: List[List[int]] = []
+    for row in matrix:
+        irow = [_require_int(x, "matrix.entry") for x in row]
+        int_mat.append(irow)
+        for v in irow:
+            frob_sq += v * v
+
+    prod_d = 1
+    for d in diag:
+        prod_d *= d
+    lhs = (q ** q) * (prod_d * prod_d)
+    rhs = frob_sq ** q
+    if lhs > rhs:
+        raise alg.AlgebraSecurityError("Exact Hadamard-AM-GM Frobenius height bound violated")
+
+    prime_checks: List[dict] = []
+    if diag[-1] <= 1_000_000:
+        primes = sorted(_factor_small_primes(diag[-1]).keys())
+        q_mat = [[Fraction(x, 1) for x in r] for r in int_mat]
+        for p in primes:
+            rk_p = tg.exact_rank_mod_p(q_mat, p)
+            rank_drop = q - rk_p
+            div_count = sum(1 for d in diag if d % p == 0)
+            ord_sum = 0
+            for d in diag:
+                rem = d
+                while rem % p == 0:
+                    ord_sum += 1
+                    rem //= p
+            if rank_drop != div_count or rank_drop > ord_sum:
+                raise alg.AlgebraSecurityError(f"Prime p={p} rank-drop mismatch vs SNF invariant factors")
+            prime_checks.append(
+                {
+                    "prime": p,
+                    "rank_mod_p": rk_p,
+                    "rank_drop": rank_drop,
+                    "snf_ord_p_sum": ord_sum,
+                }
+            )
+
+    return {
+        "rank_q": q,
+        "snf_invariant_factors": [_format_int_safe(d) for d in diag],
+        "frob_norm_sq": _format_int_safe(frob_sq),
+        "prod_d": _format_int_safe(prod_d),
+        "lhs_q_pow_q_prod_d_sq": _format_int_safe(lhs),
+        "rhs_frob_sq_pow_q": _format_int_safe(rhs),
+        "adelic_height_bound_holds": True,
+        "prime_rank_drop_checks": prime_checks,
+        "verified": True,
+    }
+
+
+def verify_a3_padic_restriction_monotonicity(
+    tensor: tg.ExactTensor,
+    maps: Sequence[Sequence[Sequence[object]]],
+    prime: int,
+) -> dict:
+    """Zero-float verification of def:A-price(ii): Z_(p)-integral restriction cannot increase Pi_p(T)."""
+    if not isinstance(tensor, tg.ExactTensor):
+        raise alg.AlgebraSecurityError("tensor must be an ExactTensor")
+    p = tg._check_prime(prime, "verify_a3_padic_restriction_monotonicity.prime")
+    if not isinstance(maps, (list, tuple)) or len(maps) != len(tensor.shape):
+        raise alg.AlgebraSecurityError("maps length must match tensor order")
+    for m, mat in enumerate(maps):
+        if not isinstance(mat, (list, tuple)) or not (1 <= len(mat) <= tg.MAX_TENSOR_DIM):
+            raise alg.AlgebraSecurityError(f"maps[{m}] must be a 2D matrix with 1..{tg.MAX_TENSOR_DIM} rows")
+        for r_idx, row in enumerate(mat):
+            if not isinstance(row, (list, tuple)) or len(row) != tensor.shape[m]:
+                raise alg.AlgebraSecurityError(
+                    f"maps[{m}][{r_idx}] must be a sequence of length {tensor.shape[m]}"
+                )
+            for c_idx, entry in enumerate(row):
+                q_val = _require_fraction(entry, f"maps[{m}][{r_idx}][{c_idx}]")
+                v_p = tg.padic_valuation_q(q_val, p)
+                if v_p is not None and v_p < 0:
+                    raise alg.AlgebraSecurityError(
+                        f"Non-p-integral restriction entry {q_val} at mode {m} ({r_idx},{c_idx}) for p={p}"
+                    )
+
+    pi_before = tg.padic_tensor_functional(tensor, p)
+    restricted = tg.apply_restriction(tensor, maps)
+    pi_after = tg.padic_tensor_functional(restricted, p)
+    if pi_after is not None:
+        if pi_before is None or pi_after > pi_before:
+            raise alg.AlgebraSecurityError(
+                f"p-adic restriction monotonicity violated: Pi_{p}(out)={pi_after} > Pi_{p}(in)={pi_before}"
+            )
+    return {
+        "prime": p,
+        "pi_before": pi_before,
+        "pi_after": pi_after,
+        "monotonicity_holds": True,
+        "verified": True,
+    }
+
+
+def verify_a3_support_width_convexity(
+    pts_a: Sequence[Sequence[object]],
+    pts_b: Sequence[Sequence[object]],
+    directions: Sequence[Sequence[object]],
+) -> dict:
+    """Zero-float exact verification of support-function midpoint subadditivity h_{A+B}(d) <= h_A(d) + h_B(d),
+    which implies exact midpoint convexity W((A + B)/2) <= (W(A) + W(B))/2 of the Crofton width functional.
+    """
+    if not isinstance(pts_a, (list, tuple)) or not isinstance(pts_b, (list, tuple)):
+        raise alg.AlgebraSecurityError("pts_a and pts_b must be sequences of 2D integer points")
+    if len(pts_a) != len(pts_b) or not (2 <= len(pts_a) <= MAX_GRAPH_N):
+        raise alg.AlgebraSecurityError(f"pts_a and pts_b must have equal length in 2..{MAX_GRAPH_N}")
+    if not isinstance(directions, (list, tuple)) or not (1 <= len(directions) <= MAX_SUPPORT_DIRS):
+        raise alg.AlgebraSecurityError(f"directions must have length 1..{MAX_SUPPORT_DIRS}")
+
+    a_pts: List[Tuple[int, int]] = []
+    for idx, p in enumerate(pts_a):
+        if not isinstance(p, (list, tuple)) or len(p) != 2:
+            raise alg.AlgebraSecurityError(f"pts_a[{idx}] must be a 2D integer point")
+        a_pts.append((_require_int(p[0], f"pts_a[{idx}].x"), _require_int(p[1], f"pts_a[{idx}].y")))
+    b_pts: List[Tuple[int, int]] = []
+    for idx, p in enumerate(pts_b):
+        if not isinstance(p, (list, tuple)) or len(p) != 2:
+            raise alg.AlgebraSecurityError(f"pts_b[{idx}] must be a 2D integer point")
+        b_pts.append((_require_int(p[0], f"pts_b[{idx}].x"), _require_int(p[1], f"pts_b[{idx}].y")))
+    mid2_pts = [(ax + bx, ay + by) for (ax, ay), (bx, by) in zip(a_pts, b_pts)]
+
+    strict_gap_count = 0
+    for idx, d in enumerate(directions):
+        if not isinstance(d, (list, tuple)) or len(d) != 2:
+            raise alg.AlgebraSecurityError(f"directions[{idx}] must be a 2D integer vector")
+        dx = _require_int(d[0], f"dir[{idx}].x")
+        dy = _require_int(d[1], f"dir[{idx}].y")
+        if dx == 0 and dy == 0:
+            raise alg.AlgebraSecurityError(f"directions[{idx}] must be nonzero")
+        ha = max(dx * x + dy * y for x, y in a_pts)
+        hb = max(dx * x + dy * y for x, y in b_pts)
+        hm2 = max(dx * x + dy * y for x, y in mid2_pts)
+        if hm2 > ha + hb:
+            raise alg.AlgebraSecurityError(f"Support-function midpoint convexity violated at dir {d}: {hm2} > {ha + hb}")
+        if hm2 < ha + hb:
+            strict_gap_count += 1
+
+    return {
+        "n_points": len(a_pts),
+        "directions_checked": len(directions),
+        "strict_gap_directions": strict_gap_count,
+        "support_subadditivity_holds": True,
+        "verified": True,
+    }
+
+
+def verify_a3_axioms_suite() -> dict:
+    """Run all zero-float algebraic verifications of the Theorem A3 axiom stack."""
+    car_checks = [
+        verify_a3_car_exterior_identity(3, 1),
+        verify_a3_car_exterior_identity(4, 2),
+        verify_a3_car_exterior_identity(5, 2),
+    ]
+    mat_checks = [
+        verify_a3_matrix_adelic_height([[1, 0], [0, 8]]),
+        verify_a3_matrix_adelic_height([[2, 4, 4], [-6, 6, 12], [10, -4, -16]]),
+        verify_a3_matrix_adelic_height([[3, 6, 0, 9], [0, 15, 30, 45], [6, 12, 0, 18], [9, 3, 15, 27]]),
+    ]
+    # Exact p-adic restriction monotonicity on per_3 under Z_(2)-integral maps
+    per3 = tg.ExactTensor.from_sparse(
+        (3, 3, 3),
+        [
+            ((0, 1, 2), 1), ((0, 2, 1), 1), ((1, 0, 2), 1),
+            ((1, 2, 0), 1), ((2, 0, 1), 1), ((2, 1, 0), 1),
+        ],
+        name="per_3",
+    )
+    z2_maps = [
+        [[Fraction(1), Fraction(2), Fraction(0)], [Fraction(0), Fraction(1, 3), Fraction(4)], [Fraction(2), Fraction(0), Fraction(1)]],
+        [[Fraction(1), Fraction(0), Fraction(2)], [Fraction(0), Fraction(1), Fraction(0)], [Fraction(0), Fraction(2, 5), Fraction(1)]],
+        [[Fraction(1), Fraction(0), Fraction(0)], [Fraction(0), Fraction(1), Fraction(2)], [Fraction(0), Fraction(0), Fraction(1)]],
+    ]
+    mono_check = verify_a3_padic_restriction_monotonicity(per3, z2_maps, prime=2)
+    dirs = [(1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1), (2, 1), (-1, 2), (3, -2), (-2, -3)]
+    width_check = verify_a3_support_width_convexity([(0, 0), (4, 0), (1, 3), (0, 2)], [(0, 2), (2, 0), (3, 1), (4, 4)], dirs)
+    return {
+        "car_exterior_identities": car_checks,
+        "matrix_adelic_height_proofs": mat_checks,
+        "padic_restriction_monotonicity": mono_check,
+        "crofton_support_convexity": width_check,
+        "all_algebraic_a3_checks_verified": True,
+    }
+
+
 def run_complexity_tradeoff_discoveries(
     openai_ntkf: str | pathlib.Path = "examples/openai-sac-atg.ntkf",
     npt_cqa_ntkf: str | pathlib.Path = "examples/nagi-npt-cqa.ntkf",
@@ -685,6 +1286,36 @@ def run_complexity_tradeoff_discoveries(
     refl_g10 = verify_pairwise_reflection_obstruction(10, g10)
     # Minimal edge-deletion example at n=4 (K_4 minus 2 incident edges => delta=1 <= 4-3)
     refl_k4_minus_2 = verify_pairwise_reflection_obstruction(4, [(0, 1), (1, 2), (1, 3), (2, 3)])
+
+    # Distinct-point width minimax (m=2..4 exact + m=6 2-(6,3,2) design) & weighted W_n SNF
+    w_vertex_snf = [
+        verify_weighted_w_vertex_snf([1, 2, 4]),
+        verify_weighted_w_vertex_snf([1, 2, 4, 8, 16]),
+        verify_weighted_w_vertex_snf([1, 2, 4, 8, 16, 32]),
+    ]
+    width_m4 = verify_width_minimax_cert(
+        {
+            "schema": "ntkf-width-proof-1",
+            "m": 4,
+            "rows": [3, 12, 5, 11, 14],
+            "proof": [
+                260, 264, 516, 516, 516, 524, 532, 264, 520, 264, 268, 516, 516,
+                268, 524, 532, 264, 516, 520, 520, 524, 524, 536, 516, 516, 1034,
+                1048, 516, 524, 536, 1034, 524, 540, 540, 268, 540, 262,
+            ],
+        },
+        verify_min_tree=True,
+    )
+    width_m6_upper = verify_width_minimax_cert(
+        {
+            "schema": "ntkf-width-proof-1",
+            "m": 6,
+            "rows": [7, 11, 21, 26, 28, 38, 41, 44, 49, 50],
+            "proof": [],
+        },
+        verify_min_tree=False,
+    )
+    a3_suite = verify_a3_axioms_suite()
 
     anchors: List[dict] = []
     for p_str in (openai_ntkf, npt_cqa_ntkf):
@@ -711,4 +1342,10 @@ def run_complexity_tradeoff_discoveries(
             "reflection_obstruction_G10_3n_minus_6": refl_g10,
             "reflection_obstruction_n4_delta1": refl_k4_minus_2,
         },
+        "theorem_Y_width_minimax_and_w_snf": {
+            "weighted_w_vertex_snf": w_vertex_snf,
+            "width_minimax_m4_exact": width_m4,
+            "width_minimax_m6_design_upper": width_m6_upper,
+        },
+        "theorem_Z_a3_axioms_algebraic_core": a3_suite,
     }

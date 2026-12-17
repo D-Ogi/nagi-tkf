@@ -1,0 +1,218 @@
+{
+  "bundled_examples": [
+    {
+      "bytes": 572492,
+      "cert_count": 1,
+      "file_sha256": "639e05b00e3dd747b19015ee175d60ef10bb4f64bf838e0a7d42138eec9be2d9",
+      "kb_sha256": "2d543d1dd69ec8d5695e95afd9debcfddf77e1c0f5915dce9869176bc87d247a",
+      "kobj_count": 2,
+      "opdf_count": 0,
+      "path": "../examples/openai-sac-atg.ntkf",
+      "profile": "SEMANTIC_TENSOR",
+      "root_merkle_sha256": "107336aba2323fdc7182e2ef13ae7ac1482c21940b3e6c88fdf60652b4b18082",
+      "total_mdl_cost": 32
+    },
+    {
+      "bytes": 109919,
+      "cert_count": 1,
+      "file_sha256": "55e86b4d5ce8d14b8d2fd8de54149b7bb41fef580aa0923ef9fc7979d93463e6",
+      "kb_sha256": "3ac89917275b476fd5d2eb2be924c53ecc7ac9b16ce448b69aa7676b45d53f75",
+      "kobj_count": 2,
+      "opdf_count": 0,
+      "path": "../examples/nagi-npt-cqa.ntkf",
+      "profile": "SEMANTIC_TENSOR",
+      "root_merkle_sha256": "1d158147b9a1fc88ca9dc26c5131726c56cc8be55425e408ada6bb710c8bee8f",
+      "total_mdl_cost": 24
+    },
+    {
+      "bytes": 293694,
+      "cert_count": 123,
+      "file_sha256": "0011c8ecfd31155f7fd94869ea2cfeefdfe42b3047760d8b07e1d79ff929583a",
+      "kb_sha256": "6c3dd5dd2178893b806036357d6a68dc34e9ef1ffdfa0e97afbe15c8f3e85099",
+      "kobj_count": 90,
+      "opdf_count": 3,
+      "path": "../examples/nagi-tkf-discoveries.ntkf",
+      "profile": "SEMANTIC_TENSOR",
+      "root_merkle_sha256": "7a5e5e0beff41732ffcfb1535586897a97703072fcaa108beff40204c64e3378",
+      "total_mdl_cost": 4652
+    }
+  ],
+  "invalid_ntkf": [
+    {
+      "bytes": 4288,
+      "description": "Corrupted magic byte",
+      "file_sha256": "ae34e102b7c8170ad260a304a45cc059c00926423dfe4a942fdfb929f16ded8b",
+      "path": "invalid/neg_01_bad_magic.ntkf"
+    },
+    {
+      "bytes": 4288,
+      "description": "Flipped bit in root_merkle_sha256",
+      "file_sha256": "0d7ab6af217d3e3615619c94a3e9c8ef5fde9a9cfa30b85992e9abb81c8ab3a1",
+      "path": "invalid/neg_02_bad_merkle.ntkf"
+    },
+    {
+      "bytes": 4288,
+      "description": "Non-zero inter-section 64B pad byte before ARTS",
+      "file_sha256": "12cf1869bca1e7b98c1be22c9ec799201ba8c6bff3eb495bef8b00dd721ef87a",
+      "path": "invalid/neg_03_nonzero_gap_pad.ntkf"
+    },
+    {
+      "bytes": 4289,
+      "description": "Single trailing zero byte appended",
+      "file_sha256": "50d7d7f846257aec13f84ed2b303ced04a0377c2e1e832bfdf3504a51911c97f",
+      "path": "invalid/neg_04_trailing_byte.ntkf"
+    },
+    {
+      "bytes": 4288,
+      "description": "Rehashed EROL role enum 7 > 6",
+      "file_sha256": "172f2cae59578b2735d2847c5a13f8a7fdd66a3fee200eace3f393ae71c14349",
+      "path": "invalid/neg_05_bad_erol_enum.ntkf"
+    },
+    {
+      "bytes": 4753,
+      "description": "Non-canonical whitespace inside rehashed CERT JSON",
+      "file_sha256": "69957c543a86fdfb2db7b78a02bc5b90513549cfb640802a21baa4ea8add6d3b",
+      "path": "invalid/neg_06_noncanonical_json_ws.ntkf"
+    },
+    {
+      "bytes": 4783,
+      "description": "Duplicate JSON object key inside rehashed CERT JSON",
+      "file_sha256": "1a1bde6c11f4d31631874b8bfe91729bd99bb03f8dc403f79b05b26949b136a4",
+      "path": "invalid/neg_07_dup_json_key.ntkf"
+    },
+    {
+      "bytes": 4752,
+      "description": "IEEE-754 float literal smuggled in rehashed CERT JSON",
+      "file_sha256": "743dc6dac3ad360f96efa57770da5e23994bccee312b16143f4964a6fc250fc2",
+      "path": "invalid/neg_08_float_in_cert.ntkf"
+    },
+    {
+      "bytes": 4816,
+      "description": "Valid dummy step 1==1 attempting to forge unrelated conclusion x==0",
+      "file_sha256": "cb179814096d3eb12c159093bfb3bbfd8c482101316fed6d7cf06abd6a838f52",
+      "path": "invalid/neg_09_forged_dummy_step.ntkf"
+    },
+    {
+      "bytes": 5412,
+      "description": "Invoking declared operator without transitive `uses` provenance",
+      "file_sha256": "e5e214ac375f7ae34baf0bd07875a6623cb8d720417c756279c51eddbc452eb1",
+      "path": "invalid/neg_10_undeclared_op_use.ntkf"
+    },
+    {
+      "bytes": 4875,
+      "description": "Saddle point x^3 forged as local min (q(0) == 0)",
+      "file_sha256": "6511c7054093002f6edc9bb8d9fff4fe8330cbc6201b682eacfe1477ee1ea543",
+      "path": "invalid/neg_11_forged_saddle_extremum.ntkf"
+    },
+    {
+      "bytes": 4875,
+      "description": "Truncated FINITE_HITTING_SET_CERT refutation tree missing right branch",
+      "file_sha256": "acafa036d8088ea00122a9337cf1c5a82291b6a5bb1653fd82e6bcf59ccb6d79",
+      "path": "invalid/neg_12_forged_hitting_set_tree.ntkf"
+    },
+    {
+      "bytes": 5049,
+      "description": "Mismatched clause sets between SUFFICIENCY and UNSAT_REFUTATION_TREE",
+      "file_sha256": "985ca94f0fde0b20856201384a914a67fb386bc03aa68e038eb76c1f8f98e662",
+      "path": "invalid/neg_13_mismatched_hitting_set_opt.ntkf"
+    },
+    {
+      "bytes": 5004,
+      "description": "Forged border-CP decomposition in TENSOR_NON_DEGEN_BRIDGE",
+      "file_sha256": "18950a21d8c93474923a9b1b740840371d2266498283302c55b398369ade1297",
+      "path": "invalid/neg_14_forged_tensor_bridge.ntkf"
+    },
+    {
+      "bytes": 4288,
+      "description": "Rehashed RCSR weight disagrees with ECSR transpose",
+      "file_sha256": "6f7e6992cbaf298a6696672d18caf7c7131067f8720e51f34a6f72047e14d539",
+      "path": "invalid/neg_15_rcsr_transpose_mismatch.ntkf"
+    },
+    {
+      "bytes": 4288,
+      "description": "Rehashed LIDX node_id disagrees with NODE labels",
+      "file_sha256": "238be051aea94f6dfd7f31b3155d7e04e30e15e4a240c346ea97fbfce45ff1f8",
+      "path": "invalid/neg_16_lidx_mismatch.ntkf"
+    },
+    {
+      "bytes": 21825,
+      "description": "Non-zero trailing padding bit smuggled in TOKS k-bit stream",
+      "file_sha256": "c586a14ec1f1ce1f584ef7004bfc762f1f924ad5f2dddb7799a72441fe9e75af",
+      "path": "invalid/neg_17_kbit_trailing_bits.ntkf"
+    },
+    {
+      "bytes": 6528,
+      "description": "Forged INDUCTION_POWER_PROOF referencing unproved OBLIGATION as product_lemma_id",
+      "file_sha256": "efec95dc898b82747833ad5b934c0d33c8ef3e8a58b5a40ef1391a1707d4d5d5",
+      "path": "invalid/neg_19_forged_induction_obligation.ntkf"
+    },
+    {
+      "bytes": 4880,
+      "description": "Conclusion shadowing mixing trivial lhs/rhs equality with unproved NON_DEGENERATION",
+      "file_sha256": "2f9d68d5034bd57ba31a15be6ed6d263e56e96dbf3693adea3fa1eff2d5873e4",
+      "path": "invalid/neg_20_shadowed_conclusion_keys.ntkf"
+    },
+    {
+      "bytes": 4928,
+      "description": "Direct self-recursion inside MACRO_SCHEMA.body",
+      "file_sha256": "84d81138ae8714719a82882eb2a5b985b55c345d07bb35202ccbefec815dd994",
+      "path": "invalid/neg_21_self_recursive_macro.ntkf"
+    },
+    {
+      "bytes": 4981,
+      "description": "Duplicate/zero stencil_offsets attempting to inflate stencil_size",
+      "file_sha256": "c85fb31de451fe953936ecde2ad70fbddcf7b8cb57dda2cf95670148a57205a8",
+      "path": "invalid/neg_22_duplicate_stencil_offsets.ntkf"
+    }
+  ],
+  "invalid_ntkp": [
+    {
+      "bytes": 34113,
+      "description": "Non-zero byte smuggled in 4 KiB inter-document padding of .ntkp",
+      "file_sha256": "014e8a827d7fd0fb848d78399d0c21a7740f7ee3ea20ee8b946cbae9012c687d",
+      "path": "invalid/neg_18_pack_nonzero_pad.ntkp"
+    }
+  ],
+  "schema": "nagi-tkf-conformance-v1-rc1",
+  "valid_ntkf": [
+    {
+      "bytes": 4288,
+      "cert_count": 0,
+      "description": "Minimal 19-section SEMANTIC_TENSOR container",
+      "file_sha256": "3a633e2c6caac20056099103dd08c49b129d9722cf2cc508dd7c2c0f26d58588",
+      "kb_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "kobj_count": 0,
+      "opdf_count": 0,
+      "path": "valid/pos_01_minimal_semantic.ntkf",
+      "profile": "SEMANTIC_TENSOR",
+      "root_merkle_sha256": "86df2d489147429107cb729998eaeeca950e8e4ed7dc8306a863e8da9bae7600",
+      "total_mdl_cost": 0
+    },
+    {
+      "bytes": 21825,
+      "cert_count": 17,
+      "description": "VERBATIM container with duplicate LIDX label and all 13 STEP_RULE_LIST rules (0..12)",
+      "file_sha256": "ae018634496ac3f22c77a21b11a57d19390b5325302611b298050490af854a41",
+      "kb_sha256": "fa2ec126bec9aacaa217828396e44cf49cfb0342bf4d28dae30e177dabb42e44",
+      "kobj_count": 18,
+      "opdf_count": 2,
+      "path": "valid/pos_02_verbatim_all_13_rules.ntkf",
+      "profile": "VERBATIM",
+      "root_merkle_sha256": "a206169ad85ba546268df96f211a611552ab86343b178121fc2233a9b45cc4a1",
+      "total_mdl_cost": 274
+    }
+  ],
+  "valid_ntkp": [
+    {
+      "bytes": 34113,
+      "description": "2-document 4 KiB page-aligned .ntkp pack",
+      "doc_count": 2,
+      "doc_merkles": [
+        "86df2d489147429107cb729998eaeeca950e8e4ed7dc8306a863e8da9bae7600",
+        "a206169ad85ba546268df96f211a611552ab86343b178121fc2233a9b45cc4a1"
+      ],
+      "file_sha256": "d5a7474ea7556df82ccf026b0a67864c9c4e9f3104120a45ae9c36bac7228f5f",
+      "path": "valid/pos_03_pack.ntkp"
+    }
+  ]
+}
