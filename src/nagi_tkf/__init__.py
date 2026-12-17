@@ -1,6 +1,9 @@
 """NAGI-TKF v1-rc1: Zero-Trust Zero-Copy Tensor-Knowledge Format."""
 
 from .core import (
+    CANONICAL_BOOT_MAX_BYTES,
+    CANONICAL_BOOT_SHA256_V1,
+    CANONICAL_BOOT_V1,
     CANONICAL_TAGS,
     EDGE_ROLE_ENUM,
     EDGE_ROLE_NAMES,
@@ -52,6 +55,9 @@ __all__ = [
     "tensor_tradeoffs",
     "tensor_triangle",
     "tensor_universal",
+    "CANONICAL_BOOT_MAX_BYTES",
+    "CANONICAL_BOOT_SHA256_V1",
+    "CANONICAL_BOOT_V1",
     "CANONICAL_TAGS",
     "EDGE_ROLE_ENUM",
     "EDGE_ROLE_NAMES",

@@ -4,7 +4,7 @@
 
 Can knowledge be encoded in NAGI-TKF so that a system independently recognizes what is missing, invents a needed concept or algebraic operation, and proves - under an independent verifier and identical compute budgets - that the invention solves previously unseen problems?
 
-Every proof, operator definition, assumption, dependency (`uses`), and reasoning step in this report is stored natively inside the 19-section `NAGI-TKF v1-rc1` binary container `examples/nagi-tkf-discoveries.ntkf` (`90` `KOBJ`s, `3` `OPDF`s, `123` `CERT` steps; inspect exact byte size and root Merkle digest with `python tkf.py verify examples/nagi-tkf-discoveries.ntkf`) and independently re-verified from scratch by `src/nagi_tkf/epistemic_kernel.py` (pure Python stdlib, zero floats, zero `tensor_*.py` imports, zero solver in verification) as well as by the clean-room Rust verifier `verifier-rs` built strictly from `SPEC-NAGI-TKF-v1.md`.
+Every proof, operator definition, assumption, dependency (`uses`), and reasoning step in this report is stored natively inside the 20-section `NAGI-TKF v1-rc1` binary container `examples/nagi-tkf-discoveries.ntkf` (`90` `KOBJ`s, `3` `OPDF`s, `123` `CERT` steps; inspect exact byte size and root Merkle digest with `python tkf.py verify examples/nagi-tkf-discoveries.ntkf`) and independently re-verified from scratch by `src/nagi_tkf/epistemic_kernel.py` (pure Python stdlib, zero floats, zero `tensor_*.py` imports, zero solver in verification) as well as by the clean-room Rust verifier `verifier-rs` built strictly from `SPEC-NAGI-TKF-v1.md`.
 
 ---
 

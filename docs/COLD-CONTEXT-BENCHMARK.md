@@ -6,7 +6,7 @@ Measure whether an AI agent with **zero prior knowledge** of a 12,282-line mathe
 
 ## Target Corpus
 
-- **Bundled `SEMANTIC_TENSOR` container:** `examples/openai-sac-atg.ntkf` (`572,492` bytes uncompressed, 0 raw prose tokens, canonical `EROL` L2 roles + verified `KOBJ`/`CERT` anchors - over 2.2x smaller than the 1.30 MB compressed PDF)
+- **Bundled `SEMANTIC_TENSOR` container:** `examples/openai-sac-atg.ntkf` (`575,436` bytes uncompressed with pinned Page-0 `BOOT` embedded; `572,556` bytes with `BOOT` omitted; 0 raw prose tokens, canonical `EROL` L2 roles + verified `KOBJ`/`CERT` anchors - over 2.2x smaller than the 1.30 MB compressed PDF)
 - **Source corpus encoded:**
   - `main.tex` (`571,409` bytes, 12,282 lines, `100.0%` non-whitespace coverage, `0` unresolved references)
   - `README.md` (`1,757` bytes, `100.0%` coverage)

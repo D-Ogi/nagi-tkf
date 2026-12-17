@@ -2,6 +2,8 @@
 
 Zero-trust, fail-closed, stdlib-only binary tensor-hypergraph and epistemic knowledge container.
 - Zero compression (1.0x), 64-byte section & columnar SoA array alignment (zero-copy mmap/SIMD/GPU).
+- 20 canonical sections (`BOOT..CERT`) with a 0-entropy pinned Page-0 `BOOT` descriptor (`section[0]`,
+  offset 1216, `0 B` or exact `CANONICAL_BOOT_V1` `<= 2,880 B` fitting inside OS Page 0 `[0..4096)`).
 - Dual profiles: SEMANTIC_TENSOR (default: 0-byte TOKS + RELT + INT8 FACT) and VERBATIM (k-bit TOKS).
 - Exact dynamic k-bit fixed-width packing on TOKS, MAST, RELT (zero trailing padding bits, canonical k).
 - Zero-decode on-wire lookup & bidirectional graph indexes: SYMT.offsets, LIDX, ECSR, RCSR.
@@ -45,6 +47,7 @@ PROFILE_BY_NAME = {
 HEADER_SIZE = 80
 TOC_ENTRY_SIZE = 56
 CANONICAL_TAGS: Tuple[bytes, ...] = (
+    b"BOOT",
     b"ARTS",
     b"SYMT",
     b"LIDX",
@@ -65,6 +68,7 @@ CANONICAL_TAGS: Tuple[bytes, ...] = (
     b"OPDF",
     b"CERT",
 )
+CANONICAL_BOOT_MAX_BYTES = 2880  # 1216 + 2880 == 4096 (OS Page 0 fit)
 FEAT_DIMS = 12
 NONE_U32 = 0xFFFFFFFF
 NONE_U16 = 0xFFFF
@@ -271,6 +275,75 @@ STEP_RULE_LIST: Tuple[str, ...] = (
     "FINITE_HITTING_SET_CERT",
 )
 STEP_RULE_ENUM: Dict[str, int] = {k: i for i, k in enumerate(STEP_RULE_LIST)}
+
+
+def _build_canonical_boot_v1() -> bytes:
+    """Build the frozen, 0-entropy, 100% passive Page-0 BOOT descriptor from single-source wire tables."""
+    sec_specs = (
+        "BOOT|pin",
+        "ARTS|s:I:n;r:IBBHQ32sI:n",
+        "SYMT|z:II:S,P;I:S+1;p;y:P",
+        "LIDX|z:I:L;?L{I:L;p;I:L}",
+        "NODE|s:I:N;r:BBHIIIIIII:N",
+        "TOKS|s:IBBBB:T,k;k:T:k",
+        "MATH|s:IIBBH:M,nl,rm;sw:rm{0:r:BHH:M|1:r:BII:M};r:II:nl",
+        "MAST|s:IBBBB:A,ko,kp,ks;k:A:ko,kp,ks",
+        "ECSR|z:II:N,E;I:N+1;p;?E{I:E;p;B:E;p;H:E}",
+        "RCSR|=ECSR",
+        "HYPE|s:II:H,B;B:H;I:H;I:H+1;I:B;B:B",
+        "SMTX|z:IIIBB:N,S,Z,sw,fw;I:N+1;p;?Z{w:sw:Z;p;w:fw:Z}",
+        "RELT|s:IBBBBBBBB:R,kh,kr,kt,ks,kw;k:R:kh,kr,kt,ks,kw",
+        "FACT|z:IIIIfff:N,C,r,q,rs,ep,fe;?C{I:C;p};?r{f:r;p;f:r;p;f:r;p;b:N*r;p;b:C*r;p};?q{I:q;p;I:q;p;h:q}",
+        "FEAT|z:II:N,D;f:N*D",
+        "COVG|s:I:K;r:IIIIII:K",
+        "EROL|z:II:E;B:E",
+        "KOBJ|z:IIII:K,U,B;r:BBHI32s32sII:K;p;I:K+1;I:U;p;y:B",
+        "OPDF|z:III:O,B;r:BBHI32sII:O;p;y:B",
+        "CERT|=OPDF",
+    )
+    assert tuple(s.split("|", 1)[0].encode("ascii") for s in sec_specs) == CANONICAL_TAGS
+
+    def _join_enum(table: Dict[int, str]) -> str:
+        return " ".join(table[i] for i in range(len(table)))
+
+    payload = {
+        "v": "nagi-tkf-v1-rc1",
+        "data_only": True,
+        "hdr": "LE;64B;NAGITKF\\x01;m=1;80B=<8sHBBHHQII16s+32B;toc=20x56B=<4sIQQ32s(1200B,pad0);root=sha256(b[0:48]+b[80:1200])",
+        "pack": "NAGITKP\\x01;m=1;4096B;hdr=<8sHHIQQQ8s+32B;cat=<QQQ32s8s;root=sha256(b[0:48]+cat)",
+        "rules": "kbit:lsb,(n*k+7)//8,pad0,min_k,k0=>0B;cjson:ascii,sort,nows,nofloat,nodup,d<=48",
+        "caps": "none32=0xFFFFFFFF;none16=0xFFFF;mbit=0x80000000;feat=12;maxf=16M;maxp=2G;md=64;ed=32",
+        "dec": "NODE:art16=NONE16=>NONE32,offs=cumsum;TOKS:v&1?MBIT|(v>>1):v>>1,p0=>0;MAST:pr,sym=v?v-1:NONE32;RELT:n=v&1,id=v>>1,sc=v?v-1:NONE32",
+        "epi": "kobj=assumptions,kind,metadata,record_id,statement,title,uses;rec=cjson(full);struct=cjson(assumptions,kind,statement:db,op_sha?);kb=cjson(kahn);mdl=2+|a|+|u|+|s|+op+expr(st)+expr(s)",
+        "dsl": "s=struct;z=hdr64;r=rows;p=pad64;k=kbit;w=u16/32;y=raw;?=if;sw=case",
+        "sec": list(sec_specs),
+        "e": {
+            "prof": _join_enum(PROFILE_NAMES),
+            "art": _join_enum(ART_ROLE_NAMES),
+            "nk": _join_enum(NODE_KIND_NAMES),
+            "nf": f"{NODE_FLAG_HAS_LABEL}:HAS_LABEL {NODE_FLAG_HAS_MATH_AST}:HAS_MATH_AST {NODE_FLAG_PROVED}:PROVED",
+            "mm": _join_enum(MATH_MODE_NAMES),
+            "op": _join_enum(MAST_OP_NAMES),
+            "et": _join_enum(EDGE_TYPE_NAMES),
+            "hk": _join_enum(HE_KIND_NAMES),
+            "hr": _join_enum(HE_ROLE_NAMES),
+            "rt": _join_enum(REL_TYPE_NAMES),
+            "er": _join_enum(EDGE_ROLE_NAMES),
+            "rk": " ".join(RECORD_KIND_LIST),
+            "ok": " ".join(OP_KIND_LIST),
+            "sr": " ".join(STEP_RULE_LIST),
+        },
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
+    assert len(raw) <= CANONICAL_BOOT_MAX_BYTES, f"CANONICAL_BOOT_V1 exceeds Page-0 cap: {len(raw)}"
+    return raw
+
+
+CANONICAL_BOOT_V1: bytes = _build_canonical_boot_v1()
+_EMPTY_SHA256_BYTES: bytes = hashlib.sha256(b"").digest()
+_CANONICAL_BOOT_SHA256_BYTES: bytes = hashlib.sha256(CANONICAL_BOOT_V1).digest()
+CANONICAL_BOOT_SHA256_V1: str = _CANONICAL_BOOT_SHA256_BYTES.hex()
+assert CANONICAL_BOOT_SHA256_V1 == "09618c102ecd61ac38f8093f43a4ff044ba35fd5c95de7e5fdfb55fec50dfccb"
 
 
 class TKFSecurityError(ValueError):
@@ -598,6 +671,7 @@ class TKFDocument:
     edge_roles: Tuple[int, ...] = ()
     knowledge_records: Tuple[ek.KnowledgeRecord, ...] = ()
     verified_kb: Optional[ek.VerifiedKnowledgeBase] = None
+    embed_boot: bool = False
     root_merkle_sha256: bytes = b""
     section_digests: Dict[str, str] = dataclasses.field(default_factory=dict)
 
@@ -736,6 +810,8 @@ def _validate_document_and_kb(doc: TKFDocument) -> ek.VerifiedKnowledgeBase:
     _check_u8(doc.profile, "header.profile")
     if doc.profile not in PROFILE_NAMES:
         raise TKFSecurityError(f"Unknown header profile: {doc.profile}")
+    if not isinstance(doc.embed_boot, bool):
+        raise TKFSecurityError(f"embed_boot must be bool: {doc.embed_boot!r}")
 
     n_arts = len(doc.artifacts)
     n_syms = len(doc.symbols)
@@ -1639,13 +1715,16 @@ def _decode_csr64(p: memoryview, expected_nodes: int, ctx: str) -> EdgeCSR:
 
 
 def encode_tkf(doc: TKFDocument) -> bytes:
-    """Serialize a validated TKFDocument to 64B-aligned canonical 19-section NAGI-TKF v1-rc1 bytes."""
+    """Serialize a validated TKFDocument to 64B-aligned canonical 20-section NAGI-TKF v1-rc1 bytes."""
     verified_kb = _validate_document_and_kb(doc)
 
     n_syms = len(doc.symbols)
     n_nodes = len(doc.nodes)
     n_math = len(doc.math_exprs)
     sections: List[Tuple[bytes, bytes]] = []
+
+    # 0. BOOT (0-entropy pinned Page-0 descriptor: empty or exact CANONICAL_BOOT_V1)
+    sections.append((b"BOOT", CANONICAL_BOOT_V1 if doc.embed_boot else b""))
 
     # 1. ARTS
     buf = bytearray(struct.pack("<I", len(doc.artifacts)))
@@ -1942,6 +2021,14 @@ def parse_and_verify_header_toc(mv: memoryview) -> Tuple[int, bytes, Dict[bytes,
             )
         if blen > actual_len - off:
             raise TKFSecurityError(f"Section {tag!r} exceeds file bounds")
+        if tag == b"BOOT":
+            valid_empty = blen == 0 and expected_sha == _EMPTY_SHA256_BYTES
+            valid_pinned = blen == len(CANONICAL_BOOT_V1) and expected_sha == _CANONICAL_BOOT_SHA256_BYTES
+            if not (valid_empty or valid_pinned):
+                raise TKFSecurityError(
+                    f"BOOT TOC entry rejected: length={blen}, sha256={expected_sha.hex()} "
+                    f"(must be empty 0 B or pinned CANONICAL_BOOT_V1 {len(CANONICAL_BOOT_V1)} B)"
+                )
         toc_map[tag] = (off, blen, expected_sha)
         prev_end = off + blen
 
@@ -1969,6 +2056,17 @@ def decode_tkf(raw: bytes | bytearray | memoryview) -> TKFDocument:
         sec_slices[tag] = payload
         sec_digests[tag.decode("ascii")] = actual_sha.hex()
         prev_end = off + blen
+
+    # 0. BOOT (0-entropy pinned Page-0 descriptor check)
+    boot_mv = sec_slices[b"BOOT"]
+    if len(boot_mv) == 0:
+        embed_boot = False
+    elif len(boot_mv) == len(CANONICAL_BOOT_V1) and bytes(boot_mv) == CANONICAL_BOOT_V1:
+        embed_boot = True
+    else:
+        raise TKFSecurityError(
+            f"BOOT payload rejected: must be empty or exact CANONICAL_BOOT_V1 ({len(CANONICAL_BOOT_V1)} B)"
+        )
 
     # 1. ARTS
     p = sec_slices[b"ARTS"]
@@ -2426,6 +2524,7 @@ def decode_tkf(raw: bytes | bytearray | memoryview) -> TKFDocument:
         edge_roles=edge_roles,
         knowledge_records=tuple(k_records),
         verified_kb=verified_kb,
+        embed_boot=embed_boot,
         root_merkle_sha256=root_merkle,
         section_digests=sec_digests,
     )
@@ -2437,15 +2536,21 @@ def with_epistemic_payload(
     base: TKFDocument | bytes | bytearray | memoryview,
     records: Sequence[ek.KnowledgeRecord],
     edge_roles: Optional[Sequence[int]] = None,
+    *,
+    embed_boot: Optional[bool] = None,
 ) -> bytes:
     """Attach verified epistemic KnowledgeRecords (and optional EROL) to a NAGI-TKF v1-rc1 container."""
     doc = base if isinstance(base, TKFDocument) else decode_tkf(base)
     roles = tuple(doc.edge_roles) if edge_roles is None else tuple(edge_roles)
+    use_boot = doc.embed_boot if embed_boot is None else embed_boot
+    if not isinstance(use_boot, bool):
+        raise TKFSecurityError(f"embed_boot must be bool: {use_boot!r}")
     updated = dataclasses.replace(
         doc,
         edge_roles=roles,
         knowledge_records=tuple(records),
         verified_kb=None,
+        embed_boot=use_boot,
         root_merkle_sha256=b"",
         section_digests={},
     )

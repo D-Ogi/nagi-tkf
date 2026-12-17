@@ -20,7 +20,7 @@ DISCOVERIES_EXAMPLE = REPO_ROOT / "examples" / "nagi-tkf-discoveries.ntkf"
 
 
 def _reassemble(raw: bytes, overrides: dict[bytes, bytes]) -> bytes:
-    """Reassemble a valid-Merkle 19-section v1-rc1 binary replacing selected section payloads."""
+    """Reassemble a valid-Merkle 20-section v1-rc1 binary replacing selected section payloads."""
     mv = memoryview(raw)
     profile, _, toc = core.parse_and_verify_header_toc(mv)
     sec_count = len(core.CANONICAL_TAGS)

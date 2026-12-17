@@ -527,8 +527,9 @@ def compile_openai_paper(
     lean_name: Optional[str] = "lean-385.md",
     pdf_name: Optional[str] = "paper.pdf",
     knowledge_records: Sequence[Any] = (),
+    embed_boot: bool = False,
 ) -> Tuple[tc.TKFDocument, bytes]:
-    """Compile a LaTeX monograph + companion artifacts into 19-section NAGI-TKF v1-rc1."""
+    """Compile a LaTeX monograph + companion artifacts into 20-section NAGI-TKF v1-rc1."""
     if profile not in tc.PROFILE_NAMES:
         raise tc.TKFSecurityError(f"Unknown profile: {profile}")
     interner = _SymInterner()
@@ -1496,6 +1497,7 @@ def compile_openai_paper(
         factor=factor,
         edge_roles=(),
         knowledge_records=tuple(knowledge_records),
+        embed_boot=embed_boot,
     )
     doc.edge_roles = ab.compute_canonical_l2_edge_roles(doc)
     raw = tc.encode_tkf(doc)

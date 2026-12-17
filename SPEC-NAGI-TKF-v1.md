@@ -1,7 +1,7 @@
 # NAGI-TKF v1-rc1 - Nagi Tensor-Knowledge Format (Complete Bit-Exact Binary, Security, and Epistemic Kernel Specification)
 
-Status: `v1-rc1` (`magic = b"NAGITKF\x01"`, `minor_version = 1`, 19 canonical 64-byte aligned sections + `.ntkp` 4 KiB page-aligned multi-document pack container)
-Purpose: A self-contained, bit-exact wire and verification specification for a zero-copy `mmap`, zero-trust binary tensor-hypergraph and proof-carrying knowledge container. A clean-room verifier in any programming language MUST be implementable strictly from this document and the frozen conformance vectors in `conformance/`, without inspecting any reference implementation.
+Status: `v1-rc1` (`magic = b"NAGITKF\x01"`, `minor_version = 1`, 20 canonical 64-byte aligned sections `BOOT..CERT` + `.ntkp` 4 KiB page-aligned multi-document pack container)
+Purpose: A self-contained, bit-exact wire and verification specification for a zero-copy `mmap`, zero-trust binary tensor-hypergraph and proof-carrying knowledge container. A clean-room verifier in any programming language MUST be implementable strictly from this document, the frozen Page-0 `BOOT` descriptor (`schema/nagi-tkf-v1-rc1.boot.json`), and the frozen conformance vectors in `conformance/`, without inspecting any reference implementation.
 
 All multi-byte integers and IEEE-754 `f32` values are **little-endian**. All section offsets and internal alignment boundaries use `align_up(n, A) = (n + A - 1) & ~(A - 1)`. Every check in this specification is **fail-closed**: any violation MUST cause immediate rejection.
 
@@ -12,11 +12,12 @@ All multi-byte integers and IEEE-754 `f32` values are **little-endian**. All sec
 1. **Zero Executable Surface:** No scripts, macros, bytecode, reflection, external URIs, symlinks, or filesystem paths. Readers opening files by path MUST reject symlinks and non-regular files (`O_NOFOLLOW` + `fstat`) and enforce `MAX_FILE_BYTES` before reading.
 2. **Zero Compression (1.0x Expansion):** Every section is stored uncompressed (`section.flags == 0`). Compactness uses two explicit profiles (`0 = SEMANTIC_TENSOR` default with 0-byte `TOKS`; `1 = VERBATIM` with exact dynamic $k$-bit `TOKS`) and canonical $k$-bit packing on `TOKS`, `MAST`, and `RELT`.
 3. **Verify-Before-Parse Cryptography:**
-   - The 80-byte fixed header commits `root_merkle_sha256 = SHA-256(header[0..48] || toc_bytes[0..1064])`.
+   - The 80-byte fixed header commits `root_merkle_sha256 = SHA-256(header[0..48] || toc_bytes[0..1120])`.
    - Every TOC entry commits `section.sha256 = SHA-256(section_payload)`.
-   - Full verifiers MUST validate file size, header fields, `root_merkle_sha256`, 64-byte TOC alignment, all inter-section zero-fill padding bytes, and every section `SHA-256` BEFORE decoding section payloads.
+   - Full verifiers MUST validate file size, header fields, `root_merkle_sha256`, 64-byte TOC alignment, all inter-section zero-fill padding bytes, every section `SHA-256`, and the 0-entropy pinned `BOOT` payload BEFORE decoding section payloads.
 4. **Zero-Slack Alignment and Zero-Fill Padding:**
-   - Section `0` (`ARTS`) starts at `align_up(header_and_toc_bytes, 64) = align_up(1144, 64) = 1152`.
+   - Section `0` (`BOOT`) starts at `align_up(header_and_toc_bytes, 64) = align_up(1200, 64) = 1216`.
+   - When `BOOT` is embedded (`2,877` bytes, `embed_boot=True`), bytes `[0..4096)` (Header `80 B` + TOC `1,120 B` + `16 B` zero pad + `BOOT` `2,877 B` + `3 B` zero pad) fit entirely inside OS Page 0, and section `1` (`ARTS`) starts at offset `4096`. When `BOOT` is omitted (`0` bytes, default for dense `.ntkp` shards), `ARTS` starts at offset `1216`.
    - Section `i > 0` starts at `align_up(prev_offset + prev_byte_len, 64)`.
    - Every inter-section padding byte in `[prev_end, offset)` and every internal 64-byte padding byte MUST equal `0x00`.
    - The final section (`CERT`) MUST end at `offset + byte_len == total_file_bytes == actual_file_size` (zero trailing bytes).
@@ -31,7 +32,8 @@ All multi-byte integers and IEEE-754 `f32` values are **little-endian**. All sec
 | `MAX_FILE_BYTES` | `16,777,216` (`16 MiB`) | Single `.ntkf` file |
 | `MAX_PACK_BYTES` | `2,147,483,648` (`2 GiB`) | Single `.ntkp` pack |
 | `MAX_PACK_DOCS` | `1,048,576` | `.ntkp` document count |
-| `MAX_SECTIONS` | `24` | TOC section cap (exact `19` in `v1-rc1`) |
+| `MAX_SECTIONS` | `24` | TOC section cap (exact `20` in `v1-rc1`) |
+| `CANONICAL_BOOT_MAX_BYTES` | `2,880` | OS Page-0 fit ceiling (`1216 + len(BOOT) <= 4096`; exact `2,877` when embedded) |
 | `MAX_ARTIFACTS` | `64` | `ARTS` and `COVG` rows |
 | `MAX_STRINGS` | `262,144` | `SYMT` symbol count |
 | `MAX_STRING_BYTES` | `131,072` (`128 KiB`) | Single `SYMT` UTF-8 byte length |
@@ -130,29 +132,36 @@ Struct prefix `<8sHBBHHQII16s` (bytes `0..48`) + `root_merkle_sha256` (bytes `48
 | 8 | 2 | `u16` | `minor_version` | `1` |
 | 10 | 1 | `u8` | `profile` | `0` or `1` |
 | 11 | 1 | `u8` | `flags` | `0` |
-| 12 | 2 | `u16` | `section_count` | `19` |
+| 12 | 2 | `u16` | `section_count` | `20` |
 | 14 | 2 | `u16` | `reserved0` | `0` |
 | 16 | 8 | `u64` | `total_file_bytes` | `== len(file)` and `<= MAX_FILE_BYTES` |
-| 24 | 4 | `u32` | `header_and_toc_bytes` | `== 80 + 19 * 56 = 1144` |
+| 24 | 4 | `u32` | `header_and_toc_bytes` | `== 80 + 20 * 56 = 1200` |
 | 28 | 4 | `u32` | `reserved1` | `0` |
 | 32 | 16 | `u8[16]` | `reserved2` | all `0x00` |
-| 48 | 32 | `u8[32]` | `root_merkle_sha256` | `SHA-256(file[0..48] || file[80..1144])` |
+| 48 | 32 | `u8[32]` | `root_merkle_sha256` | `SHA-256(file[0..48] || file[80..1200])` |
 
-### 4.2 Section TOC (Bytes `80..1144`, `19 * 56 = 1064` bytes)
+### 4.2 Section TOC (Bytes `80..1200`, `20 * 56 = 1120` bytes)
 
 Canonical fixed order:
-`ARTS`, `SYMT`, `LIDX`, `NODE`, `TOKS`, `MATH`, `MAST`, `ECSR`, `RCSR`, `HYPE`, `SMTX`, `RELT`, `FACT`, `FEAT`, `COVG`, `EROL`, `KOBJ`, `OPDF`, `CERT`.
+`BOOT`, `ARTS`, `SYMT`, `LIDX`, `NODE`, `TOKS`, `MATH`, `MAST`, `ECSR`, `RCSR`, `HYPE`, `SMTX`, `RELT`, `FACT`, `FEAT`, `COVG`, `EROL`, `KOBJ`, `OPDF`, `CERT`.
 
 Each 56-byte entry (`<4sIQQ32s`):
 - `tag: u8[4]` (exact match to canonical order)
 - `flags: u32` (MUST be `0`)
-- `offset: u64` (`== align_up(prev_end, 64)`, `offset % 64 == 0`; `prev_end = 1144` for section `0`)
+- `offset: u64` (`== align_up(prev_end, 64)`, `offset % 64 == 0`; `prev_end = 1200` for section `0` (`BOOT`), so `BOOT.offset == 1216`)
 - `byte_len: u64` (`offset + byte_len <= total_file_bytes`)
 - `sha256: u8[32]` (`== SHA-256(file[offset .. offset + byte_len])`)
 
 Every inter-section byte in `[prev_end, offset)` MUST be `0x00`, and final `offset + byte_len == total_file_bytes`.
 
-### 4.3 Exact Layout and Invariants of All 19 Sections
+### 4.3 Exact Layout and Invariants of All 20 Sections
+
+0. **`BOOT` (0-Entropy Pinned Page-0 Format Descriptor):**
+   - Payload MUST be strictly either:
+     - **Omitted (`byte_len == 0`):** empty byte slice `b""` (SHA-256 `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`), default for dense `.ntkp` shards; **OR**
+     - **Embedded (`byte_len == 2,877`):** byte-for-byte identical to the frozen companion file `schema/nagi-tkf-v1-rc1.boot.json` (`CANONICAL_BOOT_V1`, SHA-256 `09618c102ecd61ac38f8093f43a4ff044ba35fd5c95de7e5fdfb55fec50dfccb`).
+   - **Zero-Entropy Pinning Invariant:** Verifiers MUST reject ANY non-empty `BOOT` payload whose raw bytes do not exactly match `CANONICAL_BOOT_V1` (even if its TOC `SHA-256`, `root_merkle_sha256`, and JSON syntax are valid). `BOOT` is 100% passive wire-grammar metadata (`"data_only":true`) and carries strictly 0 bits of author-controlled entropy; it MUST NEVER carry agent instructions or imperative text.
+   - **Page-0 Placement:** Because `BOOT.offset == 1216` and `len(CANONICAL_BOOT_V1) == 2877`, Header + TOC + pre-`BOOT` zero pad + `BOOT` + post-`BOOT` zero pad occupy exact bytes `[0..4096)` (OS Page 0), placing section `1` (`ARTS`) at exact offset `4096` when embedded.
 
 1. **`ARTS`:** `u32 n_arts` (`<= 64`), followed by `n_arts` rows of 52 bytes (`<IBBHQ32sI`):
    - `(art_id: u32, role: u8, flags: u8, reserved: u16, byte_len: u64, sha256: u8[32], name_sym_id: u32)`.

@@ -133,6 +133,7 @@ def cmd_compile(args: argparse.Namespace) -> None:
         "readme_name": args.readme,
         "lean_name": None if args.no_lean else args.lean,
         "pdf_name": None if args.no_pdf else args.pdf,
+        "embed_boot": bool(args.embed_boot),
     }
     if args.readme_title is not None:
         kwargs["readme_title"] = args.readme_title
@@ -145,6 +146,8 @@ def cmd_compile(args: argparse.Namespace) -> None:
         "status": "OK",
         "version": f"1.{tc.MINOR_VERSION} (v1-rc1)",
         "profile": tc.PROFILE_NAMES[doc.profile],
+        "embed_boot": doc.embed_boot,
+        "boot_bytes": len(tc.CANONICAL_BOOT_V1) if doc.embed_boot else 0,
         "output": str(out_path),
         "bytes": len(raw),
         "file_sha256": hashlib.sha256(raw).hexdigest(),
@@ -177,6 +180,9 @@ def cmd_verify(args: argparse.Namespace) -> None:
         "status": "VERIFIED",
         "version": f"1.{tc.MINOR_VERSION} (v1-rc1)",
         "profile": tc.PROFILE_NAMES[doc.profile],
+        "embed_boot": doc.embed_boot,
+        "boot_bytes": len(tc.CANONICAL_BOOT_V1) if doc.embed_boot else 0,
+        "boot_sha256": doc.section_digests["BOOT"],
         "file": str(p),
         "bytes": len(raw),
         "file_sha256": hashlib.sha256(raw).hexdigest(),
@@ -218,6 +224,7 @@ def cmd_stats(args: argparse.Namespace) -> None:
     print(json.dumps({
         "version": f"1.{tc.MINOR_VERSION} (v1-rc1)",
         "profile": tc.PROFILE_NAMES[doc.profile],
+        "embed_boot": doc.embed_boot,
         "nodes_total": len(doc.nodes),
         "node_kinds": dict(sorted(kind_counts.items())),
         "symbols_unique": len(doc.symbols),
@@ -706,6 +713,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     p.add_argument("--no-lean", action="store_true")
     p.add_argument("--pdf", default="paper.pdf")
     p.add_argument("--no-pdf", action="store_true")
+    p.add_argument("--embed-boot", action="store_true", help="Embed pinned Page-0 CANONICAL_BOOT_V1 descriptor")
     p.set_defaults(func=cmd_compile)
 
     p = sub.add_parser("verify")

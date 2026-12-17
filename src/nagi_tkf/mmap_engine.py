@@ -2,7 +2,8 @@
 
 Pillar 1 + 2 + 3:
 - Opens regular non-symlink files via read-only mmap (or slices an MmapPack memoryview).
-- On open: verifies ONLY the 80B header + 19-entry TOC (1,144 bytes = 1 OS page!).
+- On open: verifies ONLY the 80B header + 20-entry TOC (1,200 bytes = 1 OS page!), including the
+  0-entropy pinned BOOT TOC digest invariant.
 - On first access to any section tag: verifies SHA-256 against the Merkle-authenticated TOC
   and verifies zero-fill alignment padding fail-closed, caching the verified tag.
 - Exposes 64-byte-aligned zero-copy memoryviews (and optional read-only np.frombuffer views)
@@ -74,7 +75,7 @@ class MmapTKF:
         self._lidx_cache: Optional[Tuple[int, memoryview, memoryview]] = None
         self._csr_cache: Dict[bytes, Tuple[int, int, memoryview, memoryview, memoryview, memoryview]] = {}
 
-        # Verify ONLY Header + TOC (1,144 bytes = 1 OS page!) on open!
+        # Verify ONLY Header + TOC (1,200 bytes = 1 OS page!) on open!
         try:
             self.profile, self.root_merkle_sha256, self._toc = tc.parse_and_verify_header_toc(self._mv)
             if expected_merkle is not None and self.root_merkle_sha256 != expected_merkle:
@@ -163,12 +164,28 @@ class MmapTKF:
                 actual_sha = hashlib.sha256(view).digest()
                 if actual_sha != expected_sha:
                     raise tc.TKFSecurityError(f"Lazy Verify-on-Touch SHA-256 mismatch on section {tag!r}")
+                if tag == b"BOOT":
+                    if len(view) != 0 and (
+                        len(view) != len(tc.CANONICAL_BOOT_V1) or bytes(view) != tc.CANONICAL_BOOT_V1
+                    ):
+                        raise tc.TKFSecurityError("BOOT payload does not match empty or pinned CANONICAL_BOOT_V1")
             except Exception:
                 view.release()
                 raise
             self.verified_tags.add(tag)
             self.bytes_verified += blen
         return view
+
+    def has_boot(self) -> bool:
+        """Return True iff section[0] (BOOT) carries the pinned Page-0 CANONICAL_BOOT_V1 descriptor."""
+        if self._closed:
+            raise tc.TKFSecurityError("MmapTKF is closed")
+        return self._toc[b"BOOT"][1] == len(tc.CANONICAL_BOOT_V1)
+
+    def boot_bytes(self) -> bytes:
+        """Verify and return section[0] (BOOT) bytes (b'' or exact CANONICAL_BOOT_V1)."""
+        with self.section_view(b"BOOT") as mv:
+            return bytes(mv)
 
     # ---- Pillar 3: Zero-Decode SYMT (O(log S) binary search & O(1) slice directly on mmap!) ----
 
@@ -569,18 +586,19 @@ class MmapTKF:
             return int(n_cert)
 
     def verify_epistemic(self) -> ek.VerifiedKnowledgeBase:
-        """Lazily verify all inter-section zero-pads plus KOBJ/OPDF/CERT proof replay."""
+        """Lazily verify all inter-section zero-pads, pinned BOOT, plus KOBJ/OPDF/CERT proof replay."""
         if self._closed:
             raise tc.TKFSecurityError("MmapTKF is closed")
         for tg in tc.CANONICAL_TAGS:
             t_off = self._toc[tg][0]
             tc.verify_zero_bytes(self._mv, self._prev_end[tg], t_off, f"pre-{tg.decode('ascii')}-pad")
+        self.boot_bytes()
         with self.section_view(b"KOBJ") as k_mv, self.section_view(b"OPDF") as o_mv, self.section_view(b"CERT") as c_mv:
             _, vkb = tc._decode_epistemic_sections(k_mv, o_mv, c_mv)
         return vkb
 
     def verify_full(self) -> tc.TKFDocument:
-        """Decode and verify all 19 sections and epistemic proofs from the mapped view."""
+        """Decode and verify all 20 sections and epistemic proofs from the mapped view."""
         if self._closed:
             raise tc.TKFSecurityError("MmapTKF is closed")
         return tc.decode_tkf(self._mv)

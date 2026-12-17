@@ -423,11 +423,11 @@ class TestTKFSecurity(unittest.TestCase):
             tc.validate_document(d3)
 
     def test_33_reject_nonzero_64b_alignment_padding_smuggling(self) -> None:
-        # Inter-section padding between TOC (1,144B) and ARTS (1,152B): bytes [1144:1152] MUST be 0x00!
+        # Inter-section padding between TOC (1,200B) and BOOT (1,216B): bytes [1200:1216] MUST be 0x00!
         b = bytearray(self.raw)
         hdr_toc = tc.HEADER_SIZE + len(tc.CANONICAL_TAGS) * tc.TOC_ENTRY_SIZE
-        _, arts_off, _ = _toc_entry(b, b"ARTS")
-        self.assertGreater(arts_off, hdr_toc)
+        _, boot_off, _ = _toc_entry(b, b"BOOT")
+        self.assertGreater(boot_off, hdr_toc)
         b[hdr_toc] = 0xAA  # smuggle 1 byte in inter-section alignment gap!
         with self.assertRaises(tc.TKFSecurityError):
             tc.decode_tkf(_resign_envelope(b))

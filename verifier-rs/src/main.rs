@@ -28,6 +28,7 @@ fn summary_to_json(s: &NtkfVerifySummary) -> JsonValue {
         JsonValue::Str(s.root_merkle_sha256.clone()),
     );
     m.insert("profile".to_string(), JsonValue::Str(s.profile.to_string()));
+    m.insert("embed_boot".to_string(), JsonValue::Bool(s.embed_boot));
     m.insert(
         "kobj_count".to_string(),
         JsonValue::Int(BigInt::from_usize(s.kobj_count)),
@@ -62,6 +63,66 @@ fn resolve_manifest_path(base_dir: &Path, rel: &str) -> Result<PathBuf, String> 
     Ok(base_dir.join(p))
 }
 
+fn verify_manifest_file_meta(
+    entry: &JsonValue,
+    group: &str,
+    rel: &str,
+    raw: &[u8],
+) -> Result<(), String> {
+    let exp_bytes = entry
+        .get("bytes")
+        .and_then(|v| v.as_usize())
+        .ok_or_else(|| format!("[{}] {}: manifest missing or invalid integer 'bytes'", group, rel))?;
+    if raw.len() != exp_bytes {
+        return Err(format!(
+            "[{}] {}: byte size {} != manifest {}",
+            group,
+            rel,
+            raw.len(),
+            exp_bytes
+        ));
+    }
+    let exp_sha = entry
+        .get("file_sha256")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            format!(
+                "[{}] {}: manifest missing or invalid string 'file_sha256'",
+                group, rel
+            )
+        })?;
+    let actual_sha = to_hex(&sha256(raw));
+    if actual_sha != exp_sha {
+        return Err(format!(
+            "[{}] {}: file_sha256 {} != manifest {}",
+            group, rel, actual_sha, exp_sha
+        ));
+    }
+    Ok(())
+}
+
+fn parse_expected_embed_boot(entry: &JsonValue) -> Result<bool, String> {
+    entry
+        .get("embed_boot")
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| "manifest missing bool embed_boot".to_string())
+}
+
+fn parse_manifest_doc_merkles<'a>(entry: &'a JsonValue) -> Result<Vec<&'a str>, String> {
+    let arr = entry
+        .get("doc_merkles")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "valid_ntkp missing doc_merkles array".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for elem in arr {
+        let s = elem
+            .as_str()
+            .ok_or_else(|| "manifest doc_merkles element must be str".to_string())?;
+        out.push(s);
+    }
+    Ok(out)
+}
+
 fn check_valid_ntkf_entry(base_dir: &Path, entry: &JsonValue, group: &str) -> Result<(), String> {
     let rel = entry
         .get("path")
@@ -69,26 +130,7 @@ fn check_valid_ntkf_entry(base_dir: &Path, entry: &JsonValue, group: &str) -> Re
         .ok_or("manifest entry missing path")?;
     let full = resolve_manifest_path(base_dir, rel)?;
     let raw = read_regular_file_bounded(&full, MAX_FILE_BYTES as u64)?;
-    if let Some(exp_bytes) = entry.get("bytes").and_then(|v| v.as_usize()) {
-        if raw.len() != exp_bytes {
-            return Err(format!(
-                "[{}] {}: byte size {} != manifest {}",
-                group,
-                rel,
-                raw.len(),
-                exp_bytes
-            ));
-        }
-    }
-    if let Some(exp_sha) = entry.get("file_sha256").and_then(|v| v.as_str()) {
-        let actual_sha = to_hex(&sha256(&raw));
-        if actual_sha != exp_sha {
-            return Err(format!(
-                "[{}] {}: file_sha256 {} != manifest {}",
-                group, rel, actual_sha, exp_sha
-            ));
-        }
-    }
+    verify_manifest_file_meta(entry, group, rel, &raw)?;
 
     let summary = verify_ntkf_bytes(&raw)
         .map_err(|e| format!("[{}] {} FAILED verification: {}", group, rel, e))?;
@@ -121,6 +163,7 @@ fn check_valid_ntkf_entry(base_dir: &Path, entry: &JsonValue, group: &str) -> Re
         .get("profile")
         .and_then(|v| v.as_str())
         .ok_or("manifest missing profile")?;
+    let exp_boot = parse_expected_embed_boot(entry)?;
 
     if summary.root_merkle_sha256 != exp_merkle {
         return Err(format!(
@@ -132,6 +175,12 @@ fn check_valid_ntkf_entry(base_dir: &Path, entry: &JsonValue, group: &str) -> Re
         return Err(format!(
             "[{}] {}: profile {} != {}",
             group, rel, summary.profile, exp_profile
+        ));
+    }
+    if summary.embed_boot != exp_boot {
+        return Err(format!(
+            "[{}] {}: embed_boot {} != {}",
+            group, rel, summary.embed_boot, exp_boot
         ));
     }
     if summary.kb_sha256 != exp_kb {
@@ -163,11 +212,12 @@ fn check_valid_ntkf_entry(base_dir: &Path, entry: &JsonValue, group: &str) -> Re
         ));
     }
     println!(
-        "PASS [{}] {} (merkle={}.. kb={}.. mdl={} kobj={} opdf={} cert={})",
+        "PASS [{}] {} (merkle={}.. kb={}.. boot={} mdl={} kobj={} opdf={} cert={})",
         group,
         rel,
         &summary.root_merkle_sha256[..12],
         &summary.kb_sha256[..12],
+        summary.embed_boot,
         summary.total_mdl_cost,
         summary.kobj_count,
         summary.opdf_count,
@@ -210,27 +260,10 @@ fn run_conformance(manifest_path: &Path) -> Result<(), String> {
             .ok_or("valid_ntkp missing path")?;
         let full = resolve_manifest_path(base_dir, rel)?;
         let raw_pack = read_regular_file_bounded(&full, MAX_PACK_BYTES)?;
-        if let Some(exp_bytes) = entry.get("bytes").and_then(|v| v.as_usize()) {
-            if raw_pack.len() != exp_bytes {
-                let msg = format!(
-                    "[valid_ntkp] {}: byte size {} != manifest {}",
-                    rel,
-                    raw_pack.len(),
-                    exp_bytes
-                );
-                eprintln!("FAIL {}", msg);
-                failures.push(msg);
-                continue;
-            }
-        }
-        if let Some(exp_sha) = entry.get("file_sha256").and_then(|v| v.as_str()) {
-            let actual_sha = to_hex(&sha256(&raw_pack));
-            if actual_sha != exp_sha {
-                let msg = format!("[valid_ntkp] {}: file_sha256 mismatch", rel);
-                eprintln!("FAIL {}", msg);
-                failures.push(msg);
-                continue;
-            }
+        if let Err(msg) = verify_manifest_file_meta(entry, "valid_ntkp", rel, &raw_pack) {
+            eprintln!("FAIL {}", msg);
+            failures.push(msg);
+            continue;
         }
         match verify_ntkp_bytes(&raw_pack) {
             Ok(res) => {
@@ -238,13 +271,7 @@ fn run_conformance(manifest_path: &Path) -> Result<(), String> {
                     .get("doc_count")
                     .and_then(|v| v.as_usize())
                     .ok_or("valid_ntkp missing doc_count")?;
-                let exp_merkles: Vec<&str> = entry
-                    .get("doc_merkles")
-                    .and_then(|v| v.as_array())
-                    .ok_or("valid_ntkp missing doc_merkles")?
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .collect();
+                let exp_merkles = parse_manifest_doc_merkles(entry)?;
                 let actual_merkles: Vec<&str> = res
                     .docs
                     .iter()
@@ -283,13 +310,10 @@ fn run_conformance(manifest_path: &Path) -> Result<(), String> {
             .ok_or("invalid_ntkf missing path")?;
         let full = resolve_manifest_path(base_dir, rel)?;
         let raw_inv = read_regular_file_bounded(&full, MAX_FILE_BYTES as u64)?;
-        if let Some(exp_sha) = entry.get("file_sha256").and_then(|v| v.as_str()) {
-            if to_hex(&sha256(&raw_inv)) != exp_sha {
-                let msg = format!("[invalid_ntkf] {}: file_sha256 mismatch", rel);
-                eprintln!("FAIL {}", msg);
-                failures.push(msg);
-                continue;
-            }
+        if let Err(msg) = verify_manifest_file_meta(entry, "invalid_ntkf", rel, &raw_inv) {
+            eprintln!("FAIL {}", msg);
+            failures.push(msg);
+            continue;
         }
         match verify_ntkf_bytes(&raw_inv) {
             Ok(_) => {
@@ -315,13 +339,10 @@ fn run_conformance(manifest_path: &Path) -> Result<(), String> {
             .ok_or("invalid_ntkp missing path")?;
         let full = resolve_manifest_path(base_dir, rel)?;
         let raw_inv = read_regular_file_bounded(&full, MAX_PACK_BYTES)?;
-        if let Some(exp_sha) = entry.get("file_sha256").and_then(|v| v.as_str()) {
-            if to_hex(&sha256(&raw_inv)) != exp_sha {
-                let msg = format!("[invalid_ntkp] {}: file_sha256 mismatch", rel);
-                eprintln!("FAIL {}", msg);
-                failures.push(msg);
-                continue;
-            }
+        if let Err(msg) = verify_manifest_file_meta(entry, "invalid_ntkp", rel, &raw_inv) {
+            eprintln!("FAIL {}", msg);
+            failures.push(msg);
+            continue;
         }
         match verify_ntkp_bytes(&raw_inv) {
             Ok(_) => {
@@ -474,5 +495,44 @@ mod tests {
             assert!(resolve_manifest_path(base, "C:foo").is_err());
             assert!(resolve_manifest_path(base, "C:\\foo\\bar").is_err());
         }
+    }
+
+    #[test]
+    fn manifest_fields_fail_closed_on_missing_or_wrong_types() {
+        let sample = b"abc";
+        let sha = to_hex(&sha256(sample));
+
+        let ok_entry = parse_json(
+            format!(r#"{{"bytes":3,"file_sha256":"{}","embed_boot":true}}"#, sha).as_bytes(),
+        )
+        .unwrap();
+        assert!(verify_manifest_file_meta(&ok_entry, "valid_ntkf", "a.ntkf", sample).is_ok());
+        assert_eq!(parse_expected_embed_boot(&ok_entry).unwrap(), true);
+
+        // Missing or wrong-typed embed_boot must fail closed.
+        let no_boot = parse_json(br#"{"bytes":3}"#).unwrap();
+        assert!(parse_expected_embed_boot(&no_boot).is_err());
+        let int_boot = parse_json(br#"{"embed_boot":1}"#).unwrap();
+        assert!(parse_expected_embed_boot(&int_boot).is_err());
+
+        // Missing or wrong-typed bytes / file_sha256 must fail closed.
+        let str_bytes = parse_json(
+            format!(r#"{{"bytes":"3","file_sha256":"{}"}}"#, sha).as_bytes(),
+        )
+        .unwrap();
+        assert!(verify_manifest_file_meta(&str_bytes, "valid_ntkf", "a.ntkf", sample).is_err());
+
+        let int_sha = parse_json(br#"{"bytes":3,"file_sha256":123}"#).unwrap();
+        assert!(verify_manifest_file_meta(&int_sha, "valid_ntkf", "a.ntkf", sample).is_err());
+
+        let missing_bytes =
+            parse_json(format!(r#"{{"file_sha256":"{}"}}"#, sha).as_bytes()).unwrap();
+        assert!(verify_manifest_file_meta(&missing_bytes, "invalid_ntkf", "b.ntkf", sample).is_err());
+
+        // Non-string element in doc_merkles must fail closed (never silently dropped).
+        let bad_merkles = parse_json(br#"{"doc_merkles":["aa",123]}"#).unwrap();
+        assert!(parse_manifest_doc_merkles(&bad_merkles).is_err());
+        let ok_merkles = parse_json(br#"{"doc_merkles":["aa","bb"]}"#).unwrap();
+        assert_eq!(parse_manifest_doc_merkles(&ok_merkles).unwrap(), vec!["aa", "bb"]);
     }
 }
