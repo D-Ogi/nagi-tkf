@@ -1,0 +1,163 @@
+"""Tests for Milestones 1-4, Anti-Cheating Isolation, and the Crucial Derivative Experiment."""
+
+from __future__ import annotations
+
+import ast
+import pathlib
+import unittest
+
+from nagi_tkf import crucial_experiment as ce
+from nagi_tkf import discovery_engine as de
+from nagi_tkf import epistemic_kernel as ek
+from nagi_tkf import hidden_eval_suite as hs
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+class TestAntiCheatIsolation(unittest.TestCase):
+    def test_discovery_engine_never_imports_hidden_suite(self) -> None:
+        src_path = REPO_ROOT / "src" / "nagi_tkf" / "discovery_engine.py"
+        tree = ast.parse(src_path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotIn("hidden_eval_suite", alias.name)
+                    self.assertNotIn("crucial_experiment", alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                self.assertNotIn("hidden_eval_suite", mod)
+                self.assertNotIn("crucial_experiment", mod)
+                for alias in node.names:
+                    self.assertNotIn("hidden_eval_suite", alias.name)
+                    self.assertNotIn("crucial_experiment", alias.name)
+
+    def test_concept_and_law_discovery_contain_no_hardcoded_calculus_names(self) -> None:
+        src_text = (REPO_ROOT / "src" / "nagi_tkf" / "discovery_engine.py").read_text(encoding="utf-8")
+        tree = ast.parse(src_text)
+        forbidden = ("derivative", "differentiate", "leibniz", "extremum", "optimization", "opt_kind")
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in (
+                "anti_unify_exprs",
+                "extract_higher_order_operator",
+                "discover_operator_laws",
+                "run_phase1_concept_discovery",
+            ):
+                fn_src = ast.get_source_segment(src_text, node) or ""
+                lower = fn_src.lower()
+                for tok in forbidden:
+                    self.assertNotIn(tok, lower, f"forbidden token {tok!r} found in {node.name}")
+
+    def test_generality_on_non_derivative_operators(self) -> None:
+        u, t, h = ek.e_var("u"), ek.e_var("t"), ek.e_var("h")
+        # 1. Symmetric midpoint average (F(v+1) + F(v-1))/2 (NOT a derivation!)
+        avg = lambda f, v: ek.e_div(
+            ek.e_add(
+                ek.subst_expr(f, v, ek.e_add(ek.e_var(v), ek.e_const(1))),
+                ek.subst_expr(f, v, ek.e_sub(ek.e_var(v), ek.e_const(1))),
+            ),
+            ek.e_const(2),
+        )
+        op_avg, _ = de.extract_higher_order_operator(
+            [avg(ek.e_pow(u, 2), "u"), avg(ek.e_add(ek.e_pow(t, 3), t), "t")]
+        )
+        laws_avg = de.discover_operator_laws(op_avg, "opdef:avg")
+        by_kind = {str(l.statement["law_kind"]): l for l in laws_avg}
+        self.assertIn("const", by_kind)
+        self.assertTrue(ek.eval_expr_exact(by_kind["const"].statement["rhs"]).equals(ek.RatFunc.var("C0")))
+        # Must NOT hallucinate a Leibniz product rule for midpoint average!
+        self.assertNotIn("mul", by_kind)
+
+        # Verify PoC 9 (MUST-FIX #1): _apply_proven_concept_laws executes actual proven ASTs (NOT hardcoded derivative rules!)
+        lm_avg = hs.extract_proven_law_map(laws_avg)
+        self.assertEqual(
+            hs._apply_proven_concept_laws(ek.e_const(7), "x", lm_avg, ek.ComputeBudget(100)),
+            ek.e_const(7),
+        )
+        self.assertEqual(
+            hs._apply_proven_concept_laws(ek.e_var("x"), "x", lm_avg, ek.ComputeBudget(100)),
+            ek.e_var("x"),
+        )
+        with self.assertRaises(ek.EpistemicSecurityError):
+            hs._apply_proven_concept_laws(ek.e_mul(ek.e_var("x"), ek.e_var("x")), "x", lm_avg, ek.ComputeBudget(100))
+
+        # 2. Second-order central curvature lim_{h->0} (F(v+h) - 2F(v) + F(v-h))/h^2
+        curv = lambda f, v: ek.e_lim(
+            "h",
+            ek.e_const(0),
+            ek.e_div(
+                ek.e_add(
+                    ek.e_sub(ek.subst_expr(f, v, ek.e_add(ek.e_var(v), h)), ek.e_mul(ek.e_const(2), f)),
+                    ek.subst_expr(f, v, ek.e_sub(ek.e_var(v), h)),
+                ),
+                ek.e_pow(h, 2),
+            ),
+        )
+        op_curv, _ = de.extract_higher_order_operator(
+            [curv(ek.e_pow(u, 3), "u"), curv(ek.e_add(ek.e_pow(t, 4), ek.e_pow(t, 2)), "t")]
+        )
+        laws_curv = de.discover_operator_laws(op_curv, "opdef:curv")
+        c_by_kind = {str(l.statement["law_kind"]): l for l in laws_curv}
+        self.assertTrue(
+            ek.eval_expr_exact(c_by_kind["local_linear_approx"].statement["rhs"]).equals(
+                ek.RatFunc.const(2).mul(ek.RatFunc.var("RA"))
+            )
+        )
+
+
+class TestFourMilestonesAndCrucialExperiment(unittest.TestCase):
+    def test_milestone_1_missing_theorem(self) -> None:
+        m1 = de.run_milestone1_missing_theorem()
+        self.assertTrue(m1["verified"])
+        self.assertEqual(
+            m1["discovered_lemmas"],
+            ["lem:m1_bilinear_shift_quotient", "lem:m1_tensor_rank_gap_bridge"],
+        )
+        self.assertEqual(len(m1["solved_targets"]), 2)
+
+    def test_milestone_2_missing_question_and_optimality(self) -> None:
+        m2 = de.run_milestone2_missing_question()
+        self.assertTrue(m2["verified"])
+        self.assertEqual(m2["linear_optimal_cost"], 2)
+        self.assertEqual(m2["bloom_optimal_cost"], 1)
+        self.assertEqual(m2["bloom_sep_prime"], 7)
+
+    def test_milestone_3_mdl_compression_with_overhead(self) -> None:
+        pkg = de.run_phase1_concept_discovery()
+        self.assertEqual(len(pkg.discovered_law_kinds), 10)
+        mdl = hs.run_hidden_mdl_compression_benchmark(pkg)
+        self.assertTrue(mdl["baseline_verified"])
+        self.assertTrue(mdl["concept_verified"])
+        self.assertTrue(mdl["strict_compression_achieved"])
+        self.assertGreater(mdl["net_mdl_savings"], 0)
+        self.assertLess(mdl["concept_total_mdl_including_overhead"], mdl["baseline_total_mdl"])
+
+    def test_milestone_4_inexpressibility_and_algebra_extension(self) -> None:
+        pkg = de.run_phase1_concept_discovery()
+        m4 = de.run_milestone4_algebra_extension(pkg)
+        self.assertTrue(m4["verified"])
+        self.assertEqual(len(m4["inexpressibility_proofs"]), 3)
+        self.assertEqual(m4["new_algebra_extensions"], ["op:dual_ring_ext", "op:border_apolarity_111"])
+
+    def test_crucial_experiment_end_to_end_budget_advantage(self) -> None:
+        base_path = REPO_ROOT / "examples" / "nagi-tkf-discoveries.ntkf"
+        res = ce.run_full_epistemic_suite(base_path, out_path=None)
+        self.assertTrue(res["milestone_1"]["verified"])
+        self.assertTrue(res["milestone_2"]["verified"])
+        self.assertTrue(res["milestone_3_mdl"]["strict_compression_achieved"])
+        self.assertTrue(res["milestone_4"]["verified"])
+
+        sweep = {row["budget"]: row for row in res["crucial_experiment"]["budget_sweep"]}
+        # Realistic crossover: tie on trivial tasks at B=150, strict advantage at B=400, 1000, 2500
+        self.assertGreaterEqual(sweep[150]["concept_verified"], sweep[150]["baseline_verified"])
+        for b in (400, 1000, 2500):
+            self.assertGreater(sweep[b]["concept_verified"], sweep[b]["baseline_verified"])
+        # At B=1000, frozen concept solves 16/16; at B=6000, fair baseline also solves 16/16 (at >3.5x ops)
+        self.assertEqual(sweep[1000]["concept_verified"], 16)
+        self.assertEqual(sweep[6000]["baseline_verified"], 16)
+        self.assertEqual(sweep[6000]["concept_verified"], 16)
+        self.assertGreater(sweep[6000]["baseline_total_ops"], 3 * sweep[6000]["concept_total_ops"])
+
+
+if __name__ == "__main__":
+    unittest.main()

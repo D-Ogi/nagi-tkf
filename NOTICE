@@ -1,0 +1,8 @@
+nagi-tkf - NAGI-TKF v1-rc1 (Nagi Tensor-Knowledge Format)
+
+Required Notice: Copyright (c) 2026 D-Ogi. Licensed under the PolyForm Noncommercial License 1.0.0 (https://polyformproject.org/licenses/noncommercial/1.0.0).
+Required Notice: Official releases and source code of nagi-tkf are published by D-Ogi at https://github.com/D-Ogi/nagi-tkf.
+
+Under the PolyForm Noncommercial License 1.0.0, the two Required Notice lines above must travel with every copy of any part of this software, modified or not.
+
+Third-party artifacts listed in THIRD-PARTY.md are not covered by the project license above and retain their original licenses and copyright notices. In particular, examples/openai-sac-atg.ntkf is a compiled NAGI-TKF v1-rc1 representation derived from the OpenAI Math Release preprint "Simultaneous adelic comparison and arithmetic tensor geometry" (December 14, 2026, https://github.com/openai/math), which is licensed under the Apache License, Version 2.0.

@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nagi-tkf"
+version = "1.0.0rc1"
+description = "NAGI-TKF v1-rc1: Zero-copy mmap, zero-trust AI-native binary tensor-and-hypergraph knowledge container"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "PolyForm-Noncommercial-1.0.0"}
+authors = [{name = "D-Ogi"}]
+dependencies = []
+
+[project.scripts]
+nagi-tkf = "nagi_tkf.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,110 @@
+# NAGI-TKF Epistemic Discovery Report: Four Milestones and the Crucial Derivative Experiment
+
+## 1. Research Question
+
+Can knowledge be encoded in NAGI-TKF so that a system independently recognizes what is missing, invents a needed concept or algebraic operation, and proves - under an independent verifier and identical compute budgets - that the invention solves previously unseen problems?
+
+Every proof, operator definition, assumption, dependency (`uses`), and reasoning step in this report is stored natively inside the 19-section `NAGI-TKF v1-rc1` binary container `examples/nagi-tkf-discoveries.ntkf` (`80` `KOBJ`s, `3` `OPDF`s, `114` `CERT` steps; inspect exact byte size and root Merkle digest with `python tkf.py verify examples/nagi-tkf-discoveries.ntkf`) and independently re-verified from scratch by `src/nagi_tkf/epistemic_kernel.py` (pure Python stdlib, zero floats, zero solver in verification).
+
+---
+
+## 2. Anti-Cheating Isolation Protocol
+
+To guarantee scientific honesty in concept invention and the Crucial Experiment:
+
+1. **Hard module boundary:** `src/nagi_tkf/discovery_engine.py` NEVER imports `hidden_eval_suite.py` or `crucial_experiment.py` (enforced by static Python AST tests in `tests/test_discovery_and_crucial_experiment.py`).
+2. **Zero hardcoded calculus templates or names:** the concept extraction (`extract_higher_order_operator`) and algebraic-law discovery (`discover_operator_laws`) functions contain zero occurrences of derivative terminology or pre-programmed formulas. Running the identical functions on unrelated non-derivative operators recovers distinct exact operators and laws (for example, midpoint average `(F(v+1)+F(v-1))/2` yields `op:c_a9f1e1e1` with `const -> C0`, `id -> x0`, `local_linear_approx -> A0 + RA` and refuses to emit a product rule; second-order central curvature yields `op:c_1c199e74` with `local_linear_approx -> 2*RA`).
+3. **Cryptographic freeze before reveal:** Phase 1 operates strictly on 10 visible tasks (5 planar secant-slope geometry tasks in variables `u0, delta`; 5 average-speed kinematics tasks in disjoint variables `t0, tau`). Its invented concept `op:c_e401448e` (`structural_sha256 = e401448e450bf521...`) and all 10 discovered algebraic laws are frozen and sealed into a binary `NAGI-TKF v1-rc1` container (`frozen_phase1_kb_sha256 = c1a1fb7162e533d3...`) and reloaded via `core.decode_tkf` BEFORE `hidden_eval_suite.py` is imported.
+4. **Zero-calculus independent verification:** every optimization solution produced by either Baseline or Treatment is verified by `LOCAL_EXTREMUM_CERT`, which evaluates the objective with `op_defs={}` and checks exact rational factorization $f(x^* + h) - f(x^*) = \pm h^{2k} Q(h)$ with $k \ge 1$ and $Q(0) > 0$.
+
+---
+
+## 3. Results Across the Four Milestones
+
+### Milestone 1: Discovering a Missing Theorem
+
+- **Symbolic algebra domain:** given base axioms (`ax:poly_ring_q`, `ax:limit_valuation`) and two concrete unsolved bilinear-shift limit goals, gap anti-unification autonomously formulates `lem:m1_bilinear_shift_quotient`, proves it via `LIMIT_EVAL`, admits it after independent verification, and resolves both target goals (`sol:m1_target_1`, `sol:m1_target_2`) strictly through `APPLY_LEMMA`.
+- **Multilinear tensor domain:** combining the `CW_4` border-rank upper bound (`6`) with the `V_3` $(1,1,1)$-border apolarity lower bound (`7`), NTKF formulates and proves `lem:m1_tensor_rank_gap_bridge`, certifying $CW_4 \not\trianglerighteq V_3$ via `TENSOR_NON_DEGEN_BRIDGE`.
+
+### Milestone 2: Inventing the Missing Question and Proving Cost Optimality
+
+- **Infinite linear-probe family (local minimum discrimination):**
+  - Catalog: pointwise evaluation `f(0) = a0` (cost 1) over quadratic local models $f(x) = a_0 + a_1 x + a_2 x^2$.
+  - Indistinguishable worlds (`thm:m2_two_worlds_local`): $W_1 = (0, 0, 1)$ (strict local min) vs $W_2 = (0, 1, 1)$ (not local min), both giving $f(0) = 0$.
+  - Out-of-catalog design (`meas:m2_optimal_cost2_pair`, cost 2): bilateral difference pair `m1 = f(1) - f(0) = a1 + a2`, `m2 = f(-1) - f(0) = -a1 + a2`, verified invertible via exact rational inverse `[[1/2, -1/2], [1/2, 1/2]]`.
+  - Cost lower bound (`LINEAR_ADVERSARY_LB`): exhaustive 3-branch symbolic adversary covering EVERY cost-1 linear functional $\mu(a_1, a_2) = \alpha a_1 + \beta a_2$ over $\mathbb{Q}^2 \setminus \{0\}$ (`alpha == 0`, `alpha != 0 & beta == 0`, `alpha != 0 & beta != 0`), proving algebraically that $\mu(W_1) - \mu(W_2) \equiv 0$ while $Q(W_1) \ne Q(W_2)$. Therefore no allowed linear measurement of cost $< 2$ resolves all cases.
+- **Homometric geometry / tensor domain (`meas:m2_bloom_asymmetric_prime`):**
+  - Catalog: all $S_m$-invariant unlabeled distance functionals (identical on Bloom's 1977 twins $A = \{0,1,4,10,12,17\}$ and $B = \{0,1,8,11,13,17\}$).
+  - Out-of-catalog design (minimal cost 1): asymmetric prime-indexed pair probe $q_2 = 7$ at pair index `1` (`(0, 2)` with distances `4` vs `8`), breaking $S_m$-invariance at strictly minimal cost `1 > 0`.
+
+### Milestone 3: Inventing a Concept and Proving Net MDL Proof Compression
+
+From the 10 visible geometry and kinematics tasks, within-example and cross-example de Bruijn anti-unification synthesizes:
+$$\texttt{op:c\_e401448e}(F, v) \;:=\; \lim_{\eta \to 0} \frac{F(v + \eta) - F(v)}{\eta}$$
+(`structural_sha256 = e401448e450bf521...`), proves unification across all 10 visible tasks, and autonomously discovers and symbolically proves **10 algebraic closure laws** via exact rational linear algebra and `AFFINE_LAW_PROOF` / `INDUCTION_POWER_PROOF`:
+`const`, `id`, `local_linear_approx`, `add`, `sub`, `scale`, `mul` (product rule), `div` (quotient rule), `chain` (composition rule), and `pow` (inductive integer power rule).
+
+Evaluating MDL proof length on a separate hidden suite of **12 unseen functions** (charging **100%** of the upfront cost of `op:c_e401448e` and all 10 proven lemmas):
+
+| Metric | MDL Cost Units |
+|---|---:|
+| Baseline total (12 hidden primitive limit proofs, 0 overhead) | `1,176` |
+| Frozen concept hidden proofs only (12 proofs using `op:c_e401448e`) | `766` |
+| Upfront cost of `op:c_e401448e` definition + all 10 proven lemmas | `+173` |
+| **Total with frozen concept (including 100% overhead)** | **`939`** |
+| **Net MDL proof compression** | **`-237` (`-20.15%`)** |
+
+### Milestone 4: Extending Its Own Algebra (Inexpressibility + Sound Extensions)
+
+- **Finite-stencil inexpressibility (`imp:m4_pointwise_inexpressible`, `imp:m4_finite_stencil_inexpressible`):** proves via constructive Lagrange-vanishing witnesses $f_2(x) = (x - x_0)\prod_{j=1}^r (x - (x_0 + h_j))$ vs $f_1(x) = 0$ that neither pointwise rational algebra $\mathcal{A}_0$ (`r = 0`) nor fixed 5-point finite-difference algebra $\mathcal{A}_1$ ($S = \{-2,-1,0,1,2\}$) can express exact infinitesimal local rate (both agree identically on $S$, yet have slopes `0` vs `4`).
+- **Dual-number ring extension (`op:dual_ring_ext`):** defines $\mathbb{Q}(\text{vars})[\varepsilon]/(\varepsilon^2)$ as an `ALGEBRA_EXTENSION` `OPDF`, proves soundness inductively across all 7 ring generators (`const, var, add, sub, mul, div, pow`) via `DUAL_EXTENSION_SOUNDNESS`, and directly solves high-degree rational tasks (`sol:m4_lagrange_witness`, `sol:m4_high_degree_rational`).
+- **Tensor Koszul inexpressibility and border apolarity extension (`imp:m4_koszul_blind_cw4_v3`, `op:border_apolarity_111`):** proves across all 6 ordered mode pairs that Koszul $K_1$/$K_2$ on $V_3$ yield at most lower bound `6 <= ub(CW_4) = 6`, extends the algebra with declarative `op:border_apolarity_111` (`7 > 6`), and resolves $CW_4 \not\trianglerighteq V_3$.
+
+---
+
+## 4. Crucial Experiment: Can NTKF Discover the Derivative?
+
+After freezing `op:c_e401448e` and its 10 proven laws into binary `NAGI-TKF v1-rc1`, we reveal **16 hidden optimization tasks** (4 easy, 4 medium, 4 hard, 4 composite - including geometric pen/box/cylinder optimization, non-integer rational optima $13/3$ and $11/2$, degree 5-9 factored products, rational quotients of powers, and degree 6-8 nested compositions).
+
+Both arms run under the **exact same deterministic primitive-operation budget `B`** (`ComputeBudget`):
+- **Baseline (No `op:c_e401448e`):** exact algebraic shift $f(x+h) - f(x)$ + exact limit cancellation + Rational Root Theorem + univariate zero-calculus certification.
+- **Frozen Concept (With `op:c_e401448e` + 10 proven laws):** executes strictly the verified `statement["rhs"]` ASTs from the frozen Phase-1 lemmas (zero hardcoded calculus formulas) combined with pure elementary ring common-power factoring, with 100% deterministic `ComputeBudget` metering on every AST substitution, simplification, factoring, and root-testing node, plus explicit `POLY_EQ` stationarity steps and identical univariate zero-calculus certification.
+
+### Deterministic Compute-Budget Sweep (16 Hidden Optimization Tasks, 100% Metered)
+
+| Compute Budget `B` (ops) | Baseline Verified | Frozen `op:c_e401448e` Verified | Gain (`Delta`) | Baseline Total Ops | Concept Total Ops |
+|---:|---:|---:|---:|---:|---:|
+| `150` | `3 / 16` | `3 / 16` (tie on easy) | `0` | `2,650` | `2,327` |
+| `400` | `8 / 16` | **`14 / 16`** | **`+6`** | `4,871` | `4,016` |
+| `1,000` | `11 / 16` | **`16 / 16`** | **`+5`** | `8,786` | `4,378` |
+| `2,500` | `13 / 16` | **`16 / 16`** | **`+3`** | `14,037` | `4,378` |
+| `6,000` | `16 / 16` | **`16 / 16`** | `0` (fairness control) | `17,584` | **`4,378` (`4.02x` fewer ops)** |
+
+### Per-Task Verification Breakdown at `B = 1,000`
+
+| Task ID | Tier | Baseline (`B=1000`) | Frozen `op:c_e401448e` (`B=1000`) | Certified `x*` | Certified `f(x*)` |
+|---|---|---:|---:|---:|---:|
+| `opt:01_quad_min` | easy | PASS (`123` ops) | PASS (`123` ops) | `3` | `2` |
+| `opt:02_fence_area` | easy | PASS (`98` ops) | PASS (`111` ops) | `5` | `50` |
+| `opt:03_cubic_local_min` | easy | PASS (`244` ops) | PASS (`271` ops) | `3` | `-12` |
+| `opt:04_open_box_vol` | easy | PASS (`178` ops) | PASS (`196` ops) | `2` | `128` |
+| `opt:05_amgm_rational` | medium | PASS (`130` ops) | PASS (`126` ops) | `4` | `8` |
+| `opt:06_cylinder_cost` | medium | PASS (`223` ops) | PASS (`212` ops) | `2` | `12` |
+| `opt:07_rational_bell` | medium | PASS (`190` ops) | PASS (`162` ops) | `2` | `1/4` |
+| `opt:08_shifted_quartic` | medium | PASS (`570` ops) | PASS (`202` ops) | `3` | `5` |
+| `opt:09_factored_deg5` | hard | PASS (`704` ops) | PASS (`264` ops) | `4` | `108` |
+| `opt:10_factored_deg6_nonint` | hard | PASS (`974` ops) | PASS (`263` ops) | `13/3` | `250000/729` |
+| `opt:11_nested_comp_deg6` | hard | EXHAUSTED (`>1000`) | **PASS (`733` ops)** | `2` | `1` |
+| `opt:12_rational_power_deg4` | hard | PASS (`302` ops) | PASS (`261` ops) | `1` | `16` |
+| `opt:13_factored_deg7` | composite | EXHAUSTED (`>1000`) | **PASS (`296` ops)** | `2` | `6912` |
+| `opt:14_factored_deg9` | composite | EXHAUSTED (`>1000`) | **PASS (`368` ops)** | `3` | `50000` |
+| `opt:15_rational_factored_deg5` | composite | EXHAUSTED (`>1000`) | **PASS (`353` ops)** | `11/2` | `12/3125` |
+| `opt:16_nested_comp_deg8` | composite | EXHAUSTED (`>1000`) | **PASS (`437` ops)** | `3` | `20` |
+
+---
+
+## 5. Honest Scope and Limitations
+
+1. **Exact rational function class:** the current epistemic kernel operates over exact multivariate rational functions $\mathbb{Q}(\mathbf{x})$ with integer powers; transcendental functions ($\sin, \exp, \log$) and irrational optima ($\sqrt{2}$) require algebraic-number or differential-field extensions not yet in `epistemic_kernel.py`.
+2. **Ansatz templates in law discovery:** `discover_operator_laws` searches generic small linear/bilinear structural bases over ring operations rather than unbounded arbitrary program synthesis; while it is completely domain-agnostic and refuses invalid laws on non-derivations, discovering higher-order nonlinear identities beyond quadratic bases remains future work.
+3. **Fairness control and real crossover:** on trivial low-degree quadratics and cubics (`B = 150`), executing symbolic AST rewrite laws carries modest overhead so both arms tie (`3/16` vs `3/16`). As degree and composite structure grow (`B = 400, 1000, 2500`), the frozen concept strictly dominates (`14>8`, `16>11`, `16>13`), and at `B = 6,000` where the uncrippled baseline also reaches `16/16`, the frozen concept still uses `4.02x` fewer total metered operations (`4,378` vs `17,584`).

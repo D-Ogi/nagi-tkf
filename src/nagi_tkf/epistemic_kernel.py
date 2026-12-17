@@ -1,0 +1,2512 @@
+"""NAGI-TKF Epistemic Proof Kernel: Exact Algebra, Declarative OPDEFs, and Independent Verifier.
+
+Domain-agnostic, pure-stdlib, zero-float, zero-solver verification kernel for
+proof-carrying knowledge objects in NAGI-TKF v1-rc1:
+
+- Exact multivariate sparse polynomials Q[x_1, ..., x_k] and rational functions
+  Q(x_1, ..., x_k) backed strictly by fractions.Fraction (no IEEE-754 floats).
+- Canonical Expr AST with de Bruijn alpha-invariant structural hashing.
+- Exact algebraic limit evaluator lim_{v -> t} N/D via shifted-variable
+  valuation and exact factor cancellation of (v - t)^k (zero calculus rules).
+- Declarative operator definitions (OPDEF) stored as verifiable data:
+  macro schemas (bounded-fuel capture-avoiding expansion) and sound algebraic
+  extensions (such as dual-number ring homomorphisms Q[eps]/(eps^2)).
+- Zero-trust independent verifier checking assumptions, acyclic `uses` DAGs,
+  step-by-step proofs, exact local/global extremum witnesses, two-world splits,
+  symbolic adversary measurement-optimality lower bounds, inexpressibility
+  invariance proofs, and deterministic MDL proof-cost accounting.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import math
+import re
+from fractions import Fraction
+from types import MappingProxyType
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+
+# ---- Hard Security & Anti-DoS Limits ----
+MAX_AST_DEPTH = 32
+MAX_AST_NODES = 2048
+MAX_POLY_VARS = 16
+MAX_POLY_DEGREE = 32
+MAX_POLY_TERMS = 1024
+MAX_RATIONAL_BITS = 4096
+MAX_RATIONAL_STR_LEN = 256
+MAX_PROOF_STEPS = 256
+MAX_OP_EXPAND_FUEL = 64
+MAX_KB_OBJECTS = 512
+MAX_NAME_LEN = 96
+MAX_STENCIL_POINTS = 16
+MAX_TEXT_LEN = 4096
+MAX_CERT_PRIME = 10_000_000
+
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:-]{0,95}$")
+_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,47}$")
+
+ALLOWED_EXPR_OPS = frozenset({
+    "const",
+    "var",
+    "add",
+    "sub",
+    "mul",
+    "div",
+    "pow",
+    "subst",
+    "lim",
+    "call",
+    "hole",
+})
+
+ALLOWED_RECORD_KINDS = frozenset({
+    "AXIOM",
+    "DEFINITION",
+    "OPERATOR_DEF",
+    "LEMMA",
+    "THEOREM",
+    "SOLUTION",
+    "MEASUREMENT_DESIGN",
+    "IMPOSSIBILITY",
+    "OBLIGATION",
+})
+
+ALLOWED_STEP_KINDS = frozenset({
+    "POLY_EQ",
+    "LIMIT_EVAL",
+    "AFFINE_LAW_PROOF",
+    "INDUCTION_POWER_PROOF",
+    "APPLY_LEMMA",
+    "LOCAL_EXTREMUM_CERT",
+    "GLOBAL_SOS_CERT",
+    "TWO_WORLDS_SPLIT",
+    "MEASUREMENT_OPTIMALITY_CERT",
+    "INEXPRESSIBILITY_CERT",
+    "DUAL_EXTENSION_SOUNDNESS",
+    "TENSOR_NON_DEGEN_BRIDGE",
+})
+
+
+class EpistemicSecurityError(ValueError):
+    """Raised fail-closed whenever an epistemic invariant, bound, or proof check fails."""
+
+
+# ---- Deterministic Budget Counter (For Fair Compute-Budget Comparisons) ----
+
+@dataclasses.dataclass
+class ComputeBudget:
+    """Deterministic primitive-operation counter for fair solver comparisons."""
+
+    limit: int
+    used: int = 0
+
+    def charge(self, ops: int = 1) -> None:
+        if type(ops) is not int or ops < 0:
+            raise EpistemicSecurityError(f"invalid budget charge: {ops!r}")
+        self.used += ops
+        if self.used > self.limit:
+            raise BudgetExhaustedError(f"compute budget exhausted ({self.used} > {self.limit})")
+
+    @property
+    def remaining(self) -> int:
+        return max(0, self.limit - self.used)
+
+
+class BudgetExhaustedError(RuntimeError):
+    """Raised when a search/solver exceeds its allotted deterministic operation budget."""
+
+
+# ---- Exact Rational Helpers (Zero Floats, Strict Types) ----
+
+def parse_exact_rational(value: Any, ctx: str = "rational") -> Fraction:
+    """Parse an exact rational strictly from int, exact Fraction, or canonical 'p/q' str."""
+    if type(value) is bool:
+        raise EpistemicSecurityError(f"{ctx}: bool is not a rational")
+    if type(value) is Fraction:
+        q = value
+    elif type(value) is int:
+        q = Fraction(value, 1)
+    elif type(value) is str:
+        s = value.strip()
+        if not s or len(s) > MAX_RATIONAL_STR_LEN:
+            raise EpistemicSecurityError(f"{ctx}: invalid rational string length")
+        if "." in s or "e" in s.lower():
+            raise EpistemicSecurityError(f"{ctx}: floating-point decimal/exponent refused: {s!r}")
+        try:
+            q = Fraction(s)
+        except (ValueError, ZeroDivisionError) as exc:
+            raise EpistemicSecurityError(f"{ctx}: malformed rational {s!r}: {exc}") from exc
+    else:
+        raise EpistemicSecurityError(f"{ctx}: unsupported type {type(value).__name__} (floats forbidden)")
+    if q.numerator.bit_length() > MAX_RATIONAL_BITS or q.denominator.bit_length() > MAX_RATIONAL_BITS:
+        raise EpistemicSecurityError(f"{ctx}: rational bit-length exceeds {MAX_RATIONAL_BITS}")
+    return q
+
+
+def format_exact_rational(q: Fraction) -> str:
+    """Format an exact Fraction canonically as 'p' or 'p/q'."""
+    q = parse_exact_rational(q, "format_exact_rational")
+    if q.denominator == 1:
+        return str(q.numerator)
+    return f"{q.numerator}/{q.denominator}"
+
+
+def _check_ident(name: Any, ctx: str = "ident") -> str:
+    if type(name) is not str or not _IDENT_RE.match(name):
+        raise EpistemicSecurityError(f"{ctx}: invalid identifier {name!r}")
+    return name
+
+
+def _check_var(name: Any, ctx: str = "var") -> str:
+    if type(name) is not str or not _VAR_RE.match(name):
+        raise EpistemicSecurityError(f"{ctx}: invalid variable name {name!r}")
+    return name
+
+
+def _canonical_json_bytes(obj: Any) -> bytes:
+    """Serialize strictly float-free canonical UTF-8 JSON bytes."""
+    _assert_no_floats(obj, "canonical_json")
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
+
+
+def _assert_no_floats(obj: Any, ctx: str, depth: int = 0) -> None:
+    if depth > 48:
+        raise EpistemicSecurityError(f"{ctx}: JSON nesting depth exceeded")
+    t = type(obj)
+    if t is float:
+        raise EpistemicSecurityError(f"{ctx}: floating-point value forbidden")
+    if t in (type(None), bool, int, str):
+        return
+    if t in (list, tuple):
+        for i, item in enumerate(obj):
+            _assert_no_floats(item, f"{ctx}[{i}]", depth + 1)
+        return
+    if t in (dict, MappingProxyType):
+        for k, v in obj.items():
+            if type(k) is not str:
+                raise EpistemicSecurityError(f"{ctx}: non-string dict key {k!r}")
+            _assert_no_floats(v, f"{ctx}.{k}", depth + 1)
+        return
+    raise EpistemicSecurityError(f"{ctx}: unsupported JSON type {t.__name__}")
+
+
+def sha256_canonical(obj: Any) -> str:
+    return hashlib.sha256(_canonical_json_bytes(obj)).hexdigest()
+
+
+# ---- Exact Multivariate Sparse Polynomials Q[x_1, ..., x_k] ----
+
+Monomial = Tuple[Tuple[str, int], ...]
+
+
+def _canonical_monomial(pairs: Iterable[Tuple[str, int]]) -> Monomial:
+    acc: Dict[str, int] = {}
+    total_deg = 0
+    for var, exp in pairs:
+        if exp == 0:
+            continue
+        if type(exp) is not int or exp < 0:
+            raise EpistemicSecurityError(f"negative/invalid monomial exponent: {exp!r}")
+        acc[var] = acc.get(var, 0) + exp
+        total_deg += exp
+    if total_deg > MAX_POLY_DEGREE:
+        raise EpistemicSecurityError(f"polynomial degree {total_deg} exceeds cap {MAX_POLY_DEGREE}")
+    return tuple(sorted((v, e) for v, e in acc.items() if e > 0))
+
+
+def _mul_monomials(m1: Monomial, m2: Monomial) -> Monomial:
+    if not m1:
+        return m2
+    if not m2:
+        return m1
+    acc: Dict[str, int] = dict(m1)
+    for v, e in m2:
+        acc[v] = acc.get(v, 0) + e
+    total = sum(acc.values())
+    if total > MAX_POLY_DEGREE:
+        raise EpistemicSecurityError(f"polynomial degree {total} exceeds cap {MAX_POLY_DEGREE}")
+    return tuple(sorted(acc.items()))
+
+
+class Poly:
+    """Immutable exact multivariate sparse polynomial over Q."""
+
+    __slots__ = ("_terms", "_vars")
+
+    def __init__(self, terms: Mapping[Monomial, Fraction]) -> None:
+        clean: Dict[Monomial, Fraction] = {}
+        var_set: Set[str] = set()
+        for mon, coeff in terms.items():
+            q = parse_exact_rational(coeff, "Poly.coeff")
+            if q == 0:
+                continue
+            cmon = _canonical_monomial(mon)
+            for v, _ in cmon:
+                var_set.add(v)
+            prev = clean.get(cmon)
+            new_q = q if prev is None else prev + q
+            if new_q == 0:
+                clean.pop(cmon, None)
+            else:
+                if (
+                    new_q.numerator.bit_length() > MAX_RATIONAL_BITS
+                    or new_q.denominator.bit_length() > MAX_RATIONAL_BITS
+                ):
+                    raise EpistemicSecurityError("polynomial coefficient bit-length cap exceeded")
+                clean[cmon] = new_q
+        if len(clean) > MAX_POLY_TERMS:
+            raise EpistemicSecurityError(f"polynomial term count {len(clean)} exceeds cap {MAX_POLY_TERMS}")
+        if len(var_set) > MAX_POLY_VARS:
+            raise EpistemicSecurityError(f"polynomial variable count {len(var_set)} exceeds cap {MAX_POLY_VARS}")
+        self._terms: Mapping[Monomial, Fraction] = MappingProxyType(clean)
+        self._vars: FrozenSet[str] = frozenset(var_set)
+
+    @classmethod
+    def zero(cls) -> "Poly":
+        return cls({})
+
+    @classmethod
+    def const(cls, value: Any) -> "Poly":
+        q = parse_exact_rational(value, "Poly.const")
+        return cls({(): q}) if q != 0 else cls({})
+
+    @classmethod
+    def var(cls, name: str) -> "Poly":
+        _check_var(name, "Poly.var")
+        return cls({((name, 1),): Fraction(1)})
+
+    @property
+    def terms(self) -> Mapping[Monomial, Fraction]:
+        return self._terms
+
+    @property
+    def variables(self) -> FrozenSet[str]:
+        return self._vars
+
+    def is_zero(self) -> bool:
+        return len(self._terms) == 0
+
+    def is_const(self) -> bool:
+        if not self._terms:
+            return True
+        return len(self._terms) == 1 and () in self._terms
+
+    def const_value(self) -> Fraction:
+        if not self.is_const():
+            raise EpistemicSecurityError("polynomial is not constant")
+        return self._terms.get((), Fraction(0))
+
+    def degree(self, var: Optional[str] = None) -> int:
+        if not self._terms:
+            return -1
+        if var is None:
+            return max(sum(e for _, e in m) for m in self._terms)
+        best = 0
+        for m in self._terms:
+            for v, e in m:
+                if v == var and e > best:
+                    best = e
+        return best
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Poly):
+            return False
+        return dict(self._terms) == dict(other._terms)
+
+    def __neg__(self) -> "Poly":
+        return Poly({m: -c for m, c in self._terms.items()})
+
+    def add(self, other: "Poly", budget: Optional[ComputeBudget] = None) -> "Poly":
+        if budget is not None:
+            budget.charge(max(1, len(self._terms) + len(other._terms)))
+        out = dict(self._terms)
+        for m, c in other._terms.items():
+            nv = out.get(m, Fraction(0)) + c
+            if nv == 0:
+                out.pop(m, None)
+            else:
+                out[m] = nv
+        return Poly(out)
+
+    def sub(self, other: "Poly", budget: Optional[ComputeBudget] = None) -> "Poly":
+        return self.add(-other, budget=budget)
+
+    def mul(self, other: "Poly", budget: Optional[ComputeBudget] = None) -> "Poly":
+        if self.is_zero() or other.is_zero():
+            if budget is not None:
+                budget.charge(1)
+            return Poly.zero()
+        if budget is not None:
+            budget.charge(max(1, len(self._terms) * len(other._terms)))
+        out: Dict[Monomial, Fraction] = {}
+        for m1, c1 in self._terms.items():
+            for m2, c2 in other._terms.items():
+                mm = _mul_monomials(m1, m2)
+                nv = out.get(mm, Fraction(0)) + c1 * c2
+                if nv == 0:
+                    out.pop(mm, None)
+                else:
+                    out[mm] = nv
+            if len(out) > MAX_POLY_TERMS:
+                raise EpistemicSecurityError("intermediate polynomial term cap exceeded")
+        return Poly(out)
+
+    def pow(self, exp: int, budget: Optional[ComputeBudget] = None) -> "Poly":
+        if type(exp) is not int or exp < 0 or exp > MAX_POLY_DEGREE:
+            raise EpistemicSecurityError(f"invalid polynomial exponent: {exp!r}")
+        if exp == 0:
+            if budget is not None:
+                budget.charge(1)
+            return Poly.const(1)
+        if self.is_zero():
+            if budget is not None:
+                budget.charge(1)
+            return Poly.zero()
+        res = Poly.const(1)
+        base = self
+        e = exp
+        while e > 0:
+            if e & 1:
+                res = res.mul(base, budget=budget)
+            e >>= 1
+            if e:
+                base = base.mul(base, budget=budget)
+        return res
+
+    def eval_var(self, var: str, val: Fraction, budget: Optional[ComputeBudget] = None) -> "Poly":
+        q = parse_exact_rational(val, "Poly.eval_var")
+        if budget is not None:
+            budget.charge(max(1, len(self._terms)))
+        out: Dict[Monomial, Fraction] = {}
+        for m, c in self._terms.items():
+            factor = Fraction(1)
+            rem: List[Tuple[str, int]] = []
+            for v, e in m:
+                if v == var:
+                    factor *= q ** e
+                else:
+                    rem.append((v, e))
+            if factor == 0:
+                continue
+            rm = tuple(rem)
+            nv = out.get(rm, Fraction(0)) + c * factor
+            if nv == 0:
+                out.pop(rm, None)
+            else:
+                out[rm] = nv
+        return Poly(out)
+
+    def eval_all(self, env: Mapping[str, Fraction], budget: Optional[ComputeBudget] = None) -> Fraction:
+        cur = self
+        for v in sorted(self._vars):
+            if v not in env:
+                raise EpistemicSecurityError(f"Poly.eval_all: missing variable {v!r}")
+            cur = cur.eval_var(v, env[v], budget=budget)
+        return cur.const_value()
+
+    def subst_poly(self, var: str, repl: "Poly", budget: Optional[ComputeBudget] = None) -> "Poly":
+        if var not in self._vars:
+            if budget is not None:
+                budget.charge(1)
+            return self
+        max_e = self.degree(var)
+        pows: List[Poly] = [Poly.const(1)]
+        for _ in range(max_e):
+            pows.append(pows[-1].mul(repl, budget=budget))
+        acc = Poly.zero()
+        for m, c in self._terms.items():
+            e_var = 0
+            rem: List[Tuple[str, int]] = []
+            for v, e in m:
+                if v == var:
+                    e_var = e
+                else:
+                    rem.append((v, e))
+            term_poly = Poly({tuple(rem): c})
+            acc = acc.add(term_poly.mul(pows[e_var], budget=budget), budget=budget)
+        return acc
+
+    def valuation_at_zero(self, var: str) -> int:
+        """Largest k >= 0 such that var^k divides self, or -1 if self == 0."""
+        if self.is_zero():
+            return -1
+        best: Optional[int] = None
+        for m in self._terms:
+            e_var = 0
+            for v, e in m:
+                if v == var:
+                    e_var = e
+                    break
+            if best is None or e_var < best:
+                best = e_var
+        return 0 if best is None else best
+
+    def div_by_var_power(self, var: str, k: int) -> "Poly":
+        if k == 0:
+            return self
+        if type(k) is not int or k < 0:
+            raise EpistemicSecurityError(f"invalid power k={k!r}")
+        out: Dict[Monomial, Fraction] = {}
+        for m, c in self._terms.items():
+            found = 0
+            rem: List[Tuple[str, int]] = []
+            for v, e in m:
+                if v == var:
+                    found = e
+                    if e > k:
+                        rem.append((v, e - k))
+                else:
+                    rem.append((v, e))
+            if found < k:
+                raise EpistemicSecurityError(f"polynomial not divisible by {var}^{k}")
+            out[tuple(rem)] = c
+        return Poly(out)
+
+    def coeff_of_var_power(self, var: str, k: int) -> "Poly":
+        """Exact coefficient polynomial of var^k."""
+        out: Dict[Monomial, Fraction] = {}
+        for m, c in self._terms.items():
+            e_var = 0
+            rem: List[Tuple[str, int]] = []
+            for v, e in m:
+                if v == var:
+                    e_var = e
+                else:
+                    rem.append((v, e))
+            if e_var == k:
+                out[tuple(rem)] = c
+        return Poly(out)
+
+    def univariate_coeffs(self, var: str) -> List[Fraction]:
+        """Return [c_0, c_1, ..., c_d] for a univariate polynomial in `var`."""
+        if self._vars - {var}:
+            raise EpistemicSecurityError(f"polynomial has extra variables: {sorted(self._vars - {var})}")
+        if self.is_zero():
+            return []
+        d = self.degree(var)
+        coeffs = [Fraction(0)] * (d + 1)
+        for m, c in self._terms.items():
+            e = m[0][1] if m else 0
+            coeffs[e] = c
+        return coeffs
+
+    def __repr__(self) -> str:
+        if not self._terms:
+            return "0"
+        parts = []
+        for m in sorted(self._terms.keys(), key=lambda x: (-sum(e for _, e in x), x)):
+            c = self._terms[m]
+            m_str = "*".join(v if e == 1 else f"{v}^{e}" for v, e in m)
+            parts.append(f"{format_exact_rational(c)}*{m_str}" if m_str else format_exact_rational(c))
+        return " + ".join(parts)
+
+
+@dataclasses.dataclass(frozen=True)
+class RatFunc:
+    """Exact rational function num / den over Q[x_1, ..., x_k] with den != 0."""
+
+    num: Poly
+    den: Poly
+
+    def __post_init__(self) -> None:
+        if self.den.is_zero():
+            raise EpistemicSecurityError("division by zero polynomial in RatFunc")
+        # Normalize constant denominator or zero numerator cleanly
+        if self.num.is_zero():
+            object.__setattr__(self, "den", Poly.const(1))
+        elif self.den.is_const():
+            inv = Fraction(1) / self.den.const_value()
+            object.__setattr__(self, "num", self.num.mul(Poly.const(inv)))
+            object.__setattr__(self, "den", Poly.const(1))
+        else:
+            # Make leading denominator coefficient 1 for canonical scaling
+            lead_m = min(self.den.terms.keys(), key=lambda m: (-sum(e for _, e in m), m))
+            lead_c = self.den.terms[lead_m]
+            if lead_c != 1:
+                inv = Fraction(1) / lead_c
+                object.__setattr__(self, "num", self.num.mul(Poly.const(inv)))
+                object.__setattr__(self, "den", self.den.mul(Poly.const(inv)))
+
+    @classmethod
+    def from_poly(cls, p: Poly) -> "RatFunc":
+        return cls(p, Poly.const(1))
+
+    @classmethod
+    def const(cls, q: Any) -> "RatFunc":
+        return cls(Poly.const(q), Poly.const(1))
+
+    @classmethod
+    def var(cls, name: str) -> "RatFunc":
+        return cls(Poly.var(name), Poly.const(1))
+
+    def is_zero(self) -> bool:
+        return self.num.is_zero()
+
+    def is_const(self) -> bool:
+        if self.num.is_zero():
+            return True
+        # Check if num = c * den
+        if self.den.is_const():
+            return self.num.is_const()
+        lead_m = min(self.den.terms.keys(), key=lambda m: (-sum(e for _, e in m), m))
+        if lead_m not in self.num.terms:
+            return False
+        c = self.num.terms[lead_m] / self.den.terms[lead_m]
+        return self.num == self.den.mul(Poly.const(c))
+
+    def const_value(self) -> Fraction:
+        if self.num.is_zero():
+            return Fraction(0)
+        if self.den.is_const() and self.num.is_const():
+            return self.num.const_value() / self.den.const_value()
+        lead_m = min(self.den.terms.keys(), key=lambda m: (-sum(e for _, e in m), m))
+        if lead_m in self.num.terms:
+            c = self.num.terms[lead_m] / self.den.terms[lead_m]
+            if self.num == self.den.mul(Poly.const(c)):
+                return c
+        raise EpistemicSecurityError("RatFunc is not constant")
+
+    def equals(self, other: "RatFunc", budget: Optional[ComputeBudget] = None) -> bool:
+        lhs = self.num.mul(other.den, budget=budget)
+        rhs = other.num.mul(self.den, budget=budget)
+        return lhs == rhs
+
+    def add(self, other: "RatFunc", budget: Optional[ComputeBudget] = None) -> "RatFunc":
+        if self.den == other.den:
+            return RatFunc(self.num.add(other.num, budget=budget), self.den)
+        n = self.num.mul(other.den, budget=budget).add(other.num.mul(self.den, budget=budget), budget=budget)
+        d = self.den.mul(other.den, budget=budget)
+        return RatFunc(n, d)
+
+    def sub(self, other: "RatFunc", budget: Optional[ComputeBudget] = None) -> "RatFunc":
+        if self.den == other.den:
+            return RatFunc(self.num.sub(other.num, budget=budget), self.den)
+        n = self.num.mul(other.den, budget=budget).sub(other.num.mul(self.den, budget=budget), budget=budget)
+        d = self.den.mul(other.den, budget=budget)
+        return RatFunc(n, d)
+
+    def mul(self, other: "RatFunc", budget: Optional[ComputeBudget] = None) -> "RatFunc":
+        return RatFunc(
+            self.num.mul(other.num, budget=budget),
+            self.den.mul(other.den, budget=budget),
+        )
+
+    def div(self, other: "RatFunc", budget: Optional[ComputeBudget] = None) -> "RatFunc":
+        if other.num.is_zero():
+            raise EpistemicSecurityError("division by zero RatFunc")
+        return RatFunc(
+            self.num.mul(other.den, budget=budget),
+            self.den.mul(other.num, budget=budget),
+        )
+
+    def pow(self, exp: int, budget: Optional[ComputeBudget] = None) -> "RatFunc":
+        if type(exp) is not int or abs(exp) > MAX_POLY_DEGREE:
+            raise EpistemicSecurityError(f"invalid RatFunc exponent {exp!r}")
+        if exp == 0:
+            if budget is not None:
+                budget.charge(1)
+            return RatFunc.const(1)
+        if exp > 0:
+            return RatFunc(self.num.pow(exp, budget=budget), self.den.pow(exp, budget=budget))
+        if self.num.is_zero():
+            raise EpistemicSecurityError("negative power of zero RatFunc")
+        return RatFunc(self.den.pow(-exp, budget=budget), self.num.pow(-exp, budget=budget))
+
+    def subst_rat(self, var: str, repl: "RatFunc", budget: Optional[ComputeBudget] = None) -> "RatFunc":
+        if var not in self.num.variables and var not in self.den.variables:
+            if budget is not None:
+                budget.charge(1)
+            return self
+        if repl.den.is_const():
+            rp = repl.num.mul(Poly.const(Fraction(1) / repl.den.const_value()), budget=budget)
+            return RatFunc(self.num.subst_poly(var, rp, budget=budget), self.den.subst_poly(var, rp, budget=budget))
+        # Homogenize substitution P(N/D) = sum c * N^e * D^(M-e)
+        d_num = self.num.degree(var)
+        d_den = self.den.degree(var)
+        m_deg = max(d_num, d_den, 0)
+        num_pows = [Poly.const(1)]
+        den_pows = [Poly.const(1)]
+        for _ in range(m_deg):
+            num_pows.append(num_pows[-1].mul(repl.num, budget=budget))
+            den_pows.append(den_pows[-1].mul(repl.den, budget=budget))
+
+        def _homog(p: Poly) -> Poly:
+            acc = Poly.zero()
+            for mon, c in p.terms.items():
+                e_var = 0
+                rem: List[Tuple[str, int]] = []
+                for v, e in mon:
+                    if v == var:
+                        e_var = e
+                    else:
+                        rem.append((v, e))
+                term = Poly({tuple(rem): c}).mul(num_pows[e_var], budget=budget).mul(
+                    den_pows[m_deg - e_var], budget=budget
+                )
+                acc = acc.add(term, budget=budget)
+            return acc
+
+        return RatFunc(_homog(self.num), _homog(self.den))
+
+    def eval_limit(self, var: str, target: "RatFunc", budget: Optional[ComputeBudget] = None) -> "RatFunc":
+        """Exact algebraic limit lim_{var -> target} self via valuation cancellation.
+
+        Zero calculus rules, zero floats: shifts var = target + u, computes exact
+        valuations a = val_u(num), b = val_u(den), cancels u^a when a == b, and
+        evaluates strictly at u = 0.
+        """
+        if var in target.num.variables or var in target.den.variables:
+            raise EpistemicSecurityError("limit target must not depend on bound limit variable")
+        shift_var = "__lim_u"
+        used_vars = self.num.variables | self.den.variables | target.num.variables | target.den.variables
+        idx = 0
+        while shift_var in used_vars:
+            idx += 1
+            shift_var = f"__lim_u{idx}"
+        shifted = self.subst_rat(var, target.add(RatFunc.var(shift_var), budget=budget), budget=budget)
+        if shifted.num.is_zero():
+            return RatFunc.const(0)
+        a = shifted.num.valuation_at_zero(shift_var)
+        b = shifted.den.valuation_at_zero(shift_var)
+        if a < b:
+            raise EpistemicSecurityError(f"limit diverges as {var} -> target (pole order {b - a})")
+        if a > b:
+            return RatFunc.const(0)
+        n_cancel = shifted.num.div_by_var_power(shift_var, a)
+        d_cancel = shifted.den.div_by_var_power(shift_var, b)
+        n0 = n_cancel.eval_var(shift_var, Fraction(0), budget=budget)
+        d0 = d_cancel.eval_var(shift_var, Fraction(0), budget=budget)
+        if d0.is_zero():
+            raise EpistemicSecurityError("limit denominator vanished after cancellation")
+        return RatFunc(n0, d0)
+
+
+# ---- Exact Expr AST Constructors & Validation ----
+
+Expr = Dict[str, Any]
+
+
+def e_const(val: Any) -> Expr:
+    return {"op": "const", "val": format_exact_rational(parse_exact_rational(val, "e_const"))}
+
+
+def e_var(name: str) -> Expr:
+    return {"op": "var", "name": _check_var(name, "e_var")}
+
+
+def e_bin(op: str, left: Expr, right: Expr) -> Expr:
+    if op not in ("add", "sub", "mul", "div"):
+        raise EpistemicSecurityError(f"invalid binary op: {op!r}")
+    return {"op": op, "args": [left, right]}
+
+
+def e_add(a: Expr, b: Expr) -> Expr:
+    return e_bin("add", a, b)
+
+
+def e_sub(a: Expr, b: Expr) -> Expr:
+    return e_bin("sub", a, b)
+
+
+def e_mul(a: Expr, b: Expr) -> Expr:
+    return e_bin("mul", a, b)
+
+
+def e_div(a: Expr, b: Expr) -> Expr:
+    return e_bin("div", a, b)
+
+
+def e_pow(base: Expr, exp: int) -> Expr:
+    if type(exp) is not int or abs(exp) > MAX_POLY_DEGREE:
+        raise EpistemicSecurityError(f"invalid e_pow exponent: {exp!r}")
+    return {"op": "pow", "base": base, "exp": exp}
+
+
+def e_subst(body: Expr, var: str, repl: Expr) -> Expr:
+    return {"op": "subst", "body": body, "var": _check_var(var, "e_subst"), "repl": repl}
+
+
+def e_lim(var: str, target: Expr, body: Expr) -> Expr:
+    return {"op": "lim", "var": _check_var(var, "e_lim"), "target": target, "body": body}
+
+
+def e_call(name: str, args: Sequence[Expr]) -> Expr:
+    return {"op": "call", "name": _check_ident(name, "e_call"), "args": list(args)}
+
+
+def e_hole(idx: int) -> Expr:
+    if type(idx) is not int or idx < 0 or idx >= 64:
+        raise EpistemicSecurityError(f"invalid hole index: {idx!r}")
+    return {"op": "hole", "idx": idx}
+
+
+def validate_expr(expr: Any, *, allow_holes: bool = False) -> Tuple[int, int]:
+    """Validate an Expr AST fail-closed; return (node_count, max_depth)."""
+    nodes = 0
+    max_d = 0
+
+    def _walk(node: Any, depth: int) -> None:
+        nonlocal nodes, max_d
+        if depth > MAX_AST_DEPTH:
+            raise EpistemicSecurityError(f"AST depth exceeds cap ({MAX_AST_DEPTH})")
+        if type(node) is not dict:
+            raise EpistemicSecurityError(f"Expr node must be dict, got {type(node).__name__}")
+        op = node.get("op")
+        if type(op) is not str or op not in ALLOWED_EXPR_OPS:
+            raise EpistemicSecurityError(f"unknown Expr op: {op!r}")
+        nodes += 1
+        if nodes > MAX_AST_NODES:
+            raise EpistemicSecurityError(f"AST node count exceeds cap ({MAX_AST_NODES})")
+        if depth > max_d:
+            max_d = depth
+
+        if op == "const":
+            if set(node.keys()) != {"op", "val"}:
+                raise EpistemicSecurityError("const node has unexpected keys")
+            parse_exact_rational(node["val"], "Expr.const")
+        elif op == "var":
+            if set(node.keys()) != {"op", "name"}:
+                raise EpistemicSecurityError("var node has unexpected keys")
+            _check_var(node["name"], "Expr.var")
+        elif op in ("add", "sub", "mul", "div"):
+            if set(node.keys()) != {"op", "args"}:
+                raise EpistemicSecurityError(f"{op} node has unexpected keys")
+            args = node["args"]
+            if type(args) is not list or len(args) != 2:
+                raise EpistemicSecurityError(f"{op} node must have exactly 2 args")
+            _walk(args[0], depth + 1)
+            _walk(args[1], depth + 1)
+        elif op == "pow":
+            if set(node.keys()) != {"op", "base", "exp"}:
+                raise EpistemicSecurityError("pow node has unexpected keys")
+            exp = node["exp"]
+            if type(exp) is not int or abs(exp) > MAX_POLY_DEGREE:
+                raise EpistemicSecurityError(f"pow exponent out of bounds: {exp!r}")
+            _walk(node["base"], depth + 1)
+        elif op == "subst":
+            if set(node.keys()) != {"op", "body", "var", "repl"}:
+                raise EpistemicSecurityError("subst node has unexpected keys")
+            vname = _check_var(node["var"], "Expr.subst.var")
+            if not allow_holes and vname.startswith("__param_"):
+                raise EpistemicSecurityError("macro parameter placeholder forbidden in closed expression")
+            _walk(node["body"], depth + 1)
+            _walk(node["repl"], depth + 1)
+        elif op == "lim":
+            if set(node.keys()) != {"op", "var", "target", "body"}:
+                raise EpistemicSecurityError("lim node has unexpected keys")
+            _check_var(node["var"], "Expr.lim.var")
+            _walk(node["target"], depth + 1)
+            _walk(node["body"], depth + 1)
+        elif op == "call":
+            if set(node.keys()) != {"op", "name", "args"}:
+                raise EpistemicSecurityError("call node has unexpected keys")
+            _check_ident(node["name"], "Expr.call.name")
+            args = node["args"]
+            if type(args) is not list or not (1 <= len(args) <= 8):
+                raise EpistemicSecurityError("call node must have 1..8 args")
+            for a in args:
+                _walk(a, depth + 1)
+        elif op == "hole":
+            if not allow_holes:
+                raise EpistemicSecurityError("hole node forbidden in ground/closed expression")
+            if set(node.keys()) != {"op", "idx"}:
+                raise EpistemicSecurityError("hole node has unexpected keys")
+            idx = node["idx"]
+            if type(idx) is not int or not (0 <= idx < 64):
+                raise EpistemicSecurityError(f"invalid hole index: {idx!r}")
+
+    _walk(expr, 1)
+    return nodes, max_d
+
+
+def expr_size(expr: Expr) -> int:
+    nodes, _ = validate_expr(expr, allow_holes=True)
+    return nodes
+
+
+def free_vars(expr: Expr) -> Set[str]:
+    """Return free variable names of an Expr AST."""
+    op = expr["op"]
+    if op == "const" or op == "hole":
+        return set()
+    if op == "var":
+        return {expr["name"]}
+    if op in ("add", "sub", "mul", "div"):
+        return free_vars(expr["args"][0]) | free_vars(expr["args"][1])
+    if op == "pow":
+        return free_vars(expr["base"])
+    if op == "subst":
+        return (free_vars(expr["body"]) - {expr["var"]}) | free_vars(expr["repl"])
+    if op == "lim":
+        return free_vars(expr["target"]) | (free_vars(expr["body"]) - {expr["var"]})
+    if op == "call":
+        out: Set[str] = set()
+        for a in expr["args"]:
+            out |= free_vars(a)
+        return out
+    raise EpistemicSecurityError(f"unknown op in free_vars: {op!r}")
+
+
+def _fresh_var(avoid: Set[str], prefix: str = "_v") -> str:
+    i = 0
+    while True:
+        cand = f"{prefix}{i}"
+        if cand not in avoid:
+            return cand
+        i += 1
+
+
+def subst_expr(expr: Expr, var: str, repl: Expr) -> Expr:
+    """Capture-avoiding syntactic substitution expr[var := repl]."""
+    op = expr["op"]
+    if op == "const" or op == "hole":
+        return dict(expr)
+    if op == "var":
+        return repl if expr["name"] == var else dict(expr)
+    if op in ("add", "sub", "mul", "div"):
+        return {"op": op, "args": [subst_expr(expr["args"][0], var, repl), subst_expr(expr["args"][1], var, repl)]}
+    if op == "pow":
+        return {"op": "pow", "base": subst_expr(expr["base"], var, repl), "exp": expr["exp"]}
+    if op == "subst":
+        bvar = expr["var"]
+        new_repl = subst_expr(expr["repl"], var, repl)
+        if bvar == var:
+            return {"op": "subst", "body": expr["body"], "var": bvar, "repl": new_repl}
+        repl_fvs = free_vars(repl)
+        body = expr["body"]
+        if bvar in repl_fvs:
+            fresh = _fresh_var(repl_fvs | free_vars(body) | {var, bvar})
+            body = subst_expr(body, bvar, e_var(fresh))
+            bvar = fresh
+        return {"op": "subst", "body": subst_expr(body, var, repl), "var": bvar, "repl": new_repl}
+    if op == "lim":
+        bvar = expr["var"]
+        new_target = subst_expr(expr["target"], var, repl)
+        if bvar == var:
+            return {"op": "lim", "var": bvar, "target": new_target, "body": expr["body"]}
+        repl_fvs = free_vars(repl)
+        body = expr["body"]
+        if bvar in repl_fvs:
+            fresh = _fresh_var(repl_fvs | free_vars(body) | {var, bvar})
+            body = subst_expr(body, bvar, e_var(fresh))
+            bvar = fresh
+        return {"op": "lim", "var": bvar, "target": new_target, "body": subst_expr(body, var, repl)}
+    if op == "call":
+        return {"op": "call", "name": expr["name"], "args": [subst_expr(a, var, repl) for a in expr["args"]]}
+    raise EpistemicSecurityError(f"unknown op in subst_expr: {op!r}")
+
+
+def instantiate_holes(template: Expr, bindings: Sequence[Expr]) -> Expr:
+    """Capture-avoiding replacement of hole(i) nodes with bindings[i]."""
+    binding_fvs: Set[str] = set()
+    for b in bindings:
+        binding_fvs |= free_vars(b)
+
+    def _inst(node: Expr) -> Expr:
+        op = node["op"]
+        if op == "const" or op == "var":
+            return dict(node)
+        if op == "hole":
+            idx = node["idx"]
+            if idx >= len(bindings):
+                raise EpistemicSecurityError(f"hole index {idx} out of range (len={len(bindings)})")
+            return _deep_copy_json(bindings[idx])
+        if op in ("add", "sub", "mul", "div"):
+            return {"op": op, "args": [_inst(node["args"][0]), _inst(node["args"][1])]}
+        if op == "pow":
+            return {"op": "pow", "base": _inst(node["base"]), "exp": node["exp"]}
+        if op == "subst":
+            vname = node["var"]
+            body = node["body"]
+            if vname.startswith("__param_"):
+                pidx = int(vname[len("__param_"):])
+                if pidx >= len(bindings) or bindings[pidx].get("op") != "var":
+                    raise EpistemicSecurityError(f"subst variable parameter {vname} must bind to a var")
+                vname = bindings[pidx]["name"]
+            elif vname in binding_fvs:
+                fresh = _fresh_var(binding_fvs | free_vars(body) | {vname}, prefix="_sb")
+                body = subst_expr(body, vname, e_var(fresh))
+                vname = fresh
+            return {"op": "subst", "body": _inst(body), "var": vname, "repl": _inst(node["repl"])}
+        if op == "lim":
+            bvar = node["var"]
+            body = node["body"]
+            if bvar in binding_fvs:
+                fresh = _fresh_var(binding_fvs | free_vars(body) | {bvar}, prefix="_lm")
+                body = subst_expr(body, bvar, e_var(fresh))
+                bvar = fresh
+            return {"op": "lim", "var": bvar, "target": _inst(node["target"]), "body": _inst(body)}
+        if op == "call":
+            return {"op": "call", "name": node["name"], "args": [_inst(a) for a in node["args"]]}
+        raise EpistemicSecurityError(f"unknown op in instantiate_holes: {op!r}")
+
+    return _inst(template)
+
+
+def debruijn_canonical(expr: Expr, *, normalize_free_vars: bool = False) -> Dict[str, Any]:
+    """Produce a de Bruijn alpha-invariant canonical AST representation."""
+    free_map: Dict[str, str] = {}
+
+    def _norm(node: Expr, env: List[str]) -> Dict[str, Any]:
+        op = node["op"]
+        if op == "const":
+            return {"op": "const", "val": format_exact_rational(parse_exact_rational(node["val"]))}
+        if op == "hole":
+            return {"op": "hole", "idx": node["idx"]}
+        if op == "var":
+            v = node["name"]
+            for i in range(len(env) - 1, -1, -1):
+                if env[i] == v:
+                    return {"op": "bvar", "idx": len(env) - 1 - i}
+            if normalize_free_vars:
+                if v not in free_map:
+                    free_map[v] = f"f{len(free_map)}"
+                return {"op": "var", "name": free_map[v]}
+            return {"op": "var", "name": v}
+        if op in ("add", "sub", "mul", "div"):
+            return {"op": op, "args": [_norm(node["args"][0], env), _norm(node["args"][1], env)]}
+        if op == "pow":
+            return {"op": "pow", "base": _norm(node["base"], env), "exp": node["exp"]}
+        if op == "subst":
+            repl_n = _norm(node["repl"], env)
+            body_n = _norm(node["body"], env + [node["var"]])
+            return {"op": "subst", "body": body_n, "repl": repl_n}
+        if op == "lim":
+            target_n = _norm(node["target"], env)
+            body_n = _norm(node["body"], env + [node["var"]])
+            return {"op": "lim", "target": target_n, "body": body_n}
+        if op == "call":
+            return {"op": "call", "name": node["name"], "args": [_norm(a, env) for a in node["args"]]}
+        raise EpistemicSecurityError(f"unknown op in debruijn_canonical: {op!r}")
+
+    return _norm(expr, [])
+
+
+def expr_structural_sha256(expr: Expr, *, normalize_free_vars: bool = False) -> str:
+    validate_expr(expr, allow_holes=True)
+    return sha256_canonical(debruijn_canonical(expr, normalize_free_vars=normalize_free_vars))
+
+
+# ---- Declarative Operator Definitions (OPDEF) ----
+
+@dataclasses.dataclass(frozen=True)
+class OperatorDef:
+    """Declarative user/model-defined operator stored as data in NAGI-TKF OPDF."""
+
+    op_id: str
+    kind: str  # "MACRO_SCHEMA" or "ALGEBRA_EXTENSION"
+    params: Tuple[str, ...]
+    body: Optional[Expr] = None  # Required for MACRO_SCHEMA
+    extension_spec: Optional[Mapping[str, Any]] = None  # Required for ALGEBRA_EXTENSION
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "op_id": self.op_id,
+            "kind": self.kind,
+            "params": list(self.params),
+        }
+        if self.body is not None:
+            out["body"] = self.body
+        if self.extension_spec is not None:
+            out["extension_spec"] = dict(self.extension_spec)
+        return out
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> "OperatorDef":
+        if type(raw) is not dict:
+            raise EpistemicSecurityError("OperatorDef must be dict")
+        allowed = {"op_id", "kind", "params", "body", "extension_spec"}
+        if not set(raw.keys()).issubset(allowed):
+            raise EpistemicSecurityError(f"OperatorDef has unknown keys: {sorted(set(raw.keys()) - allowed)}")
+        op_id = _check_ident(raw.get("op_id"), "OperatorDef.op_id")
+        kind = raw.get("kind")
+        if kind not in ("MACRO_SCHEMA", "ALGEBRA_EXTENSION"):
+            raise EpistemicSecurityError(f"unsupported OperatorDef kind: {kind!r}")
+        params = raw.get("params")
+        if type(params) is not list or not (1 <= len(params) <= 8):
+            raise EpistemicSecurityError("OperatorDef.params must be a non-empty list of 1..8 names")
+        clean_params = tuple(_check_var(p, "OperatorDef.param") for p in params)
+        if len(set(clean_params)) != len(clean_params):
+            raise EpistemicSecurityError("OperatorDef.params must be distinct")
+        if kind == "MACRO_SCHEMA":
+            if "body" not in raw or "extension_spec" in raw:
+                raise EpistemicSecurityError("MACRO_SCHEMA requires 'body' and forbids 'extension_spec'")
+            body = raw["body"]
+            validate_expr(body, allow_holes=True)
+            return cls(op_id=op_id, kind=kind, params=clean_params, body=body)
+        if "extension_spec" not in raw or "body" in raw:
+            raise EpistemicSecurityError("ALGEBRA_EXTENSION requires 'extension_spec' and forbids 'body'")
+        spec = raw["extension_spec"]
+        if type(spec) is not dict:
+            raise EpistemicSecurityError("extension_spec must be dict")
+        _assert_no_floats(spec, "extension_spec")
+        if spec.get("extension_kind") not in ("DUAL_RING_Q_EPS2", "TENSOR_BORDER_APOLARITY"):
+            raise EpistemicSecurityError(f"unsupported extension_kind: {spec.get('extension_kind')!r}")
+        return cls(op_id=op_id, kind=kind, params=clean_params, extension_spec=MappingProxyType(dict(spec)))
+
+    def structural_sha256(self) -> str:
+        if self.kind == "MACRO_SCHEMA":
+            assert self.body is not None
+            payload = {
+                "kind": self.kind,
+                "arity": len(self.params),
+                "body_db": debruijn_canonical(self.body, normalize_free_vars=False),
+            }
+        else:
+            payload = {
+                "kind": self.kind,
+                "arity": len(self.params),
+                "extension_spec": dict(self.extension_spec or {}),
+            }
+        return sha256_canonical(payload)
+
+    def mdl_cost(self) -> int:
+        if self.kind == "MACRO_SCHEMA" and self.body is not None:
+            return 2 + len(self.params) + expr_size(self.body)
+        return 4 + len(self.params) + len(dict(self.extension_spec or {}))
+
+
+# ---- Dual-Number Ring Q(x)[eps]/(eps^2) Evaluator (Used ONLY when declared as ALGEBRA_EXTENSION!) ----
+
+def _eval_dual_ring_expr(
+    expr: Expr,
+    wrt_var: str,
+    op_defs: Mapping[str, OperatorDef],
+    budget: Optional[ComputeBudget] = None,
+    fuel: int = MAX_OP_EXPAND_FUEL,
+) -> Tuple[RatFunc, RatFunc]:
+    """Evaluate (val, eps_coeff) in Q(vars)[eps]/(eps^2) via ring homomorphism."""
+    if fuel <= 0:
+        raise EpistemicSecurityError("dual evaluation fuel exhausted")
+    op = expr["op"]
+    if op == "const":
+        if budget is not None:
+            budget.charge(1)
+        return RatFunc.const(parse_exact_rational(expr["val"])), RatFunc.const(0)
+    if op == "var":
+        if budget is not None:
+            budget.charge(1)
+        v = expr["name"]
+        return RatFunc.var(v), RatFunc.const(1 if v == wrt_var else 0)
+    if op == "add":
+        v1, d1 = _eval_dual_ring_expr(expr["args"][0], wrt_var, op_defs, budget, fuel - 1)
+        v2, d2 = _eval_dual_ring_expr(expr["args"][1], wrt_var, op_defs, budget, fuel - 1)
+        return v1.add(v2, budget=budget), d1.add(d2, budget=budget)
+    if op == "sub":
+        v1, d1 = _eval_dual_ring_expr(expr["args"][0], wrt_var, op_defs, budget, fuel - 1)
+        v2, d2 = _eval_dual_ring_expr(expr["args"][1], wrt_var, op_defs, budget, fuel - 1)
+        return v1.sub(v2, budget=budget), d1.sub(d2, budget=budget)
+    if op == "mul":
+        v1, d1 = _eval_dual_ring_expr(expr["args"][0], wrt_var, op_defs, budget, fuel - 1)
+        v2, d2 = _eval_dual_ring_expr(expr["args"][1], wrt_var, op_defs, budget, fuel - 1)
+        val = v1.mul(v2, budget=budget)
+        dval = d1.mul(v2, budget=budget).add(v1.mul(d2, budget=budget), budget=budget)
+        return val, dval
+    if op == "div":
+        v1, d1 = _eval_dual_ring_expr(expr["args"][0], wrt_var, op_defs, budget, fuel - 1)
+        v2, d2 = _eval_dual_ring_expr(expr["args"][1], wrt_var, op_defs, budget, fuel - 1)
+        val = v1.div(v2, budget=budget)
+        num = d1.mul(v2, budget=budget).sub(v1.mul(d2, budget=budget), budget=budget)
+        den = v2.mul(v2, budget=budget)
+        return val, num.div(den, budget=budget)
+    if op == "pow":
+        vb, db = _eval_dual_ring_expr(expr["base"], wrt_var, op_defs, budget, fuel - 1)
+        k = expr["exp"]
+        if k == 0:
+            return RatFunc.const(1), RatFunc.const(0)
+        val = vb.pow(k, budget=budget)
+        dval = RatFunc.const(k).mul(vb.pow(k - 1, budget=budget), budget=budget).mul(db, budget=budget)
+        return val, dval
+    if op == "subst":
+        reduced = subst_expr(expr["body"], expr["var"], expr["repl"])
+        return _eval_dual_ring_expr(reduced, wrt_var, op_defs, budget, fuel - 1)
+    if op == "call":
+        expanded = expand_one_op_call(expr, op_defs)
+        return _eval_dual_ring_expr(expanded, wrt_var, op_defs, budget, fuel - 1)
+    raise EpistemicSecurityError(f"dual ring evaluator does not accept op {op!r}")
+
+
+def expand_one_op_call(expr: Expr, op_defs: Mapping[str, OperatorDef]) -> Expr:
+    """Expand a single MACRO_SCHEMA OPDEF call deterministically."""
+    if expr.get("op") != "call":
+        raise EpistemicSecurityError("expand_one_op_call requires a call expr")
+    name = expr["name"]
+    if name not in op_defs:
+        raise EpistemicSecurityError(f"undeclared operator {name!r}")
+    op_def = op_defs[name]
+    args = expr["args"]
+    if len(args) != len(op_def.params):
+        raise EpistemicSecurityError(
+            f"operator {name!r} expects {len(op_def.params)} args, got {len(args)}"
+        )
+    if op_def.kind != "MACRO_SCHEMA" or op_def.body is None:
+        raise EpistemicSecurityError(f"operator {name!r} is not a MACRO_SCHEMA")
+    expanded = instantiate_holes(op_def.body, args)
+    validate_expr(expanded, allow_holes=False)
+    return expanded
+
+
+def eval_expr_exact(
+    expr: Expr,
+    op_defs: Optional[Mapping[str, OperatorDef]] = None,
+    budget: Optional[ComputeBudget] = None,
+    fuel: int = MAX_OP_EXPAND_FUEL,
+) -> RatFunc:
+    """Evaluate any ground/symbolic Expr AST to an exact RatFunc over Q(vars).
+
+    Uses ZERO floats and ZERO built-in calculus rules: limits are evaluated purely
+    by exact shifted-polynomial valuation cancellation; OPDEF calls are expanded
+    purely from the caller's verified op_defs table.
+    """
+    validate_expr(expr, allow_holes=False)
+    ops = op_defs or {}
+
+    def _ev(node: Expr, rem_fuel: int) -> RatFunc:
+        if rem_fuel <= 0:
+            raise EpistemicSecurityError("expression evaluation fuel exhausted")
+        op = node["op"]
+        if op == "const":
+            if budget is not None:
+                budget.charge(1)
+            return RatFunc.const(parse_exact_rational(node["val"]))
+        if op == "var":
+            if budget is not None:
+                budget.charge(1)
+            return RatFunc.var(node["name"])
+        if op == "add":
+            return _ev(node["args"][0], rem_fuel).add(_ev(node["args"][1], rem_fuel), budget=budget)
+        if op == "sub":
+            return _ev(node["args"][0], rem_fuel).sub(_ev(node["args"][1], rem_fuel), budget=budget)
+        if op == "mul":
+            return _ev(node["args"][0], rem_fuel).mul(_ev(node["args"][1], rem_fuel), budget=budget)
+        if op == "div":
+            return _ev(node["args"][0], rem_fuel).div(_ev(node["args"][1], rem_fuel), budget=budget)
+        if op == "pow":
+            return _ev(node["base"], rem_fuel).pow(node["exp"], budget=budget)
+        if op == "subst":
+            reduced = subst_expr(node["body"], node["var"], node["repl"])
+            return _ev(reduced, rem_fuel - 1)
+        if op == "lim":
+            t_rf = _ev(node["target"], rem_fuel)
+            b_rf = _ev(node["body"], rem_fuel)
+            return b_rf.eval_limit(node["var"], t_rf, budget=budget)
+        if op == "call":
+            name = node["name"]
+            if name not in ops:
+                raise EpistemicSecurityError(f"undeclared operator in eval_expr_exact: {name!r}")
+            op_def = ops[name]
+            if op_def.kind == "MACRO_SCHEMA":
+                expanded = expand_one_op_call(node, ops)
+                return _ev(expanded, rem_fuel - 1)
+            if op_def.kind == "ALGEBRA_EXTENSION":
+                spec = op_def.extension_spec or {}
+                if spec.get("extension_kind") == "DUAL_RING_Q_EPS2":
+                    args = node["args"]
+                    if len(args) != 2 or args[1].get("op") != "var":
+                        raise EpistemicSecurityError("DUAL_RING_Q_EPS2 expects (expr, var)")
+                    _, dval = _eval_dual_ring_expr(args[0], args[1]["name"], ops, budget, rem_fuel - 1)
+                    return dval
+                raise EpistemicSecurityError(f"extension {spec.get('extension_kind')!r} is not scalar-evaluable")
+        raise EpistemicSecurityError(f"cannot evaluate op {op!r}")
+
+    return _ev(expr, fuel)
+
+
+# ---- Knowledge Records & Proof Objects ----
+
+@dataclasses.dataclass(frozen=True)
+class KnowledgeRecord:
+    """Self-contained proof-carrying knowledge object for NAGI-TKF v1-rc1."""
+
+    record_id: str
+    kind: str  # One of ALLOWED_RECORD_KINDS
+    title: str
+    assumptions: Tuple[str, ...]
+    uses: Tuple[str, ...]
+    statement: Mapping[str, Any]
+    steps: Tuple[Mapping[str, Any], ...]
+    operator_def: Optional[OperatorDef] = None
+    metadata: Mapping[str, Any] = dataclasses.field(default_factory=lambda: MappingProxyType({}))
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "record_id": self.record_id,
+            "kind": self.kind,
+            "title": self.title,
+            "assumptions": list(self.assumptions),
+            "uses": list(self.uses),
+            "statement": _deep_copy_json(self.statement),
+            "steps": [_deep_copy_json(s) for s in self.steps],
+            "metadata": _deep_copy_json(self.metadata),
+        }
+        if self.operator_def is not None:
+            out["operator_def"] = self.operator_def.to_dict()
+        return out
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> "KnowledgeRecord":
+        if type(raw) is not dict:
+            raise EpistemicSecurityError("KnowledgeRecord must be dict")
+        required = {"record_id", "kind", "title", "assumptions", "uses", "statement", "steps", "metadata"}
+        optional = {"operator_def"}
+        keys = set(raw.keys())
+        if not required.issubset(keys) or not keys.issubset(required | optional):
+            raise EpistemicSecurityError(f"KnowledgeRecord invalid keys: {sorted(keys)}")
+        _assert_no_floats(raw, "KnowledgeRecord")
+        rid = _check_ident(raw["record_id"], "record_id")
+        kind = raw["kind"]
+        if type(kind) is not str or kind not in ALLOWED_RECORD_KINDS:
+            raise EpistemicSecurityError(f"invalid record kind: {kind!r}")
+        title = raw["title"]
+        if type(title) is not str or not title or len(title) > 256:
+            raise EpistemicSecurityError("invalid title")
+        assumptions = raw["assumptions"]
+        if type(assumptions) is not list or not all(type(a) is str and len(a) <= MAX_TEXT_LEN for a in assumptions):
+            raise EpistemicSecurityError("assumptions must be list[str]")
+        uses = raw["uses"]
+        if type(uses) is not list or not all(type(u) is str for u in uses):
+            raise EpistemicSecurityError("uses must be list[str]")
+        clean_uses = tuple(_check_ident(u, "uses") for u in uses)
+        if len(set(clean_uses)) != len(clean_uses):
+            raise EpistemicSecurityError(f"duplicate uses in {rid!r}")
+        if rid in clean_uses:
+            raise EpistemicSecurityError(f"self-cycle in uses of {rid!r}")
+        stmt = raw["statement"]
+        if type(stmt) is not dict:
+            raise EpistemicSecurityError("statement must be dict")
+        steps = raw["steps"]
+        if type(steps) is not list or len(steps) > MAX_PROOF_STEPS:
+            raise EpistemicSecurityError("steps must be bounded list")
+        for s in steps:
+            if type(s) is not dict:
+                raise EpistemicSecurityError("each step must be dict")
+        meta = raw["metadata"]
+        if type(meta) is not dict:
+            raise EpistemicSecurityError("metadata must be dict")
+        op_def: Optional[OperatorDef] = None
+        if "operator_def" in raw:
+            op_def = OperatorDef.from_dict(raw["operator_def"])
+        return cls(
+            record_id=rid,
+            kind=kind,
+            title=title,
+            assumptions=tuple(assumptions),
+            uses=clean_uses,
+            statement=_freeze_json(stmt),
+            steps=tuple(_freeze_json(s) for s in steps),
+            operator_def=op_def,
+            metadata=_freeze_json(meta),
+        )
+
+    def record_sha256(self) -> str:
+        return sha256_canonical(self.to_dict())
+
+    def structural_sha256(self) -> str:
+        """Alpha-invariant structural hash of statement + operator_def (excluding title/metadata)."""
+        norm_stmt = _normalize_exprs_in_obj(_deep_copy_json(self.statement))
+        payload: Dict[str, Any] = {
+            "kind": self.kind,
+            "assumptions": list(self.assumptions),
+            "statement": norm_stmt,
+        }
+        if self.operator_def is not None:
+            payload["operator_def_sha256"] = self.operator_def.structural_sha256()
+        return sha256_canonical(payload)
+
+    def mdl_cost(self) -> int:
+        """Deterministic proof & definition complexity cost (AST nodes + proof steps + metadata)."""
+        cost = 2 + len(self.assumptions) + len(self.uses) + len(self.steps)
+        if self.operator_def is not None:
+            cost += self.operator_def.mdl_cost()
+        cost += _count_expr_nodes_in_obj(self.statement)
+        for st in self.steps:
+            cost += _count_expr_nodes_in_obj(st)
+        return cost
+
+
+def _freeze_json(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return MappingProxyType({k: _freeze_json(v) for k, v in obj.items()})
+    if isinstance(obj, (list, tuple)):
+        return tuple(_freeze_json(v) for v in obj)
+    return obj
+
+
+def _deep_copy_json(obj: Any) -> Any:
+    if isinstance(obj, (dict, MappingProxyType)):
+        return {k: _deep_copy_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_deep_copy_json(v) for v in obj]
+    return obj
+
+
+def _is_expr_dict(obj: Any) -> bool:
+    return isinstance(obj, (dict, MappingProxyType)) and isinstance(obj.get("op"), str) and obj["op"] in ALLOWED_EXPR_OPS
+
+
+def _normalize_exprs_in_obj(obj: Any) -> Any:
+    if _is_expr_dict(obj):
+        return debruijn_canonical(_deep_copy_json(obj), normalize_free_vars=False)
+    if isinstance(obj, (dict, MappingProxyType)):
+        return {k: _normalize_exprs_in_obj(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_normalize_exprs_in_obj(v) for v in obj]
+    return obj
+
+
+def _count_expr_nodes_in_obj(obj: Any) -> int:
+    if _is_expr_dict(obj):
+        return expr_size(_deep_copy_json(obj))
+    if isinstance(obj, (dict, MappingProxyType)):
+        total = 0
+        for v in obj.values():
+            total += _count_expr_nodes_in_obj(v)
+        return total
+    if isinstance(obj, (list, tuple)):
+        return sum(_count_expr_nodes_in_obj(v) for v in obj)
+    return 0
+
+
+# ---- Independent Step-by-Step Zero-Trust Verifier ----
+
+def _verify_domain_constraints(x_star: Fraction, constraints: Any) -> None:
+    if type(constraints) not in (list, tuple):
+        raise EpistemicSecurityError("domain_constraints must be list")
+    for c in constraints:
+        if type(c) is not dict or set(c.keys()) != {"rel", "bound"}:
+            raise EpistemicSecurityError("domain constraint must be dict with {'rel', 'bound'}")
+        rel = c.get("rel")
+        bound = parse_exact_rational(c.get("bound"), "domain_constraint.bound")
+        if rel == "gt":
+            if not (x_star > bound):
+                raise EpistemicSecurityError(f"domain constraint failed: {x_star} not > {bound}")
+        elif rel == "ge":
+            if not (x_star >= bound):
+                raise EpistemicSecurityError(f"domain constraint failed: {x_star} not >= {bound}")
+        elif rel == "lt":
+            if not (x_star < bound):
+                raise EpistemicSecurityError(f"domain constraint failed: {x_star} not < {bound}")
+        elif rel == "le":
+            if not (x_star <= bound):
+                raise EpistemicSecurityError(f"domain constraint failed: {x_star} not <= {bound}")
+        elif rel == "ne":
+            if not (x_star != bound):
+                raise EpistemicSecurityError(f"domain constraint failed: {x_star} == {bound}")
+        else:
+            raise EpistemicSecurityError(f"unknown domain constraint relation: {rel!r}")
+
+
+def _verify_poly_eq_step(step: Mapping[str, Any], op_defs: Mapping[str, OperatorDef]) -> Dict[str, Any]:
+    if set(step.keys()) != {"rule", "lhs", "rhs"}:
+        raise EpistemicSecurityError("POLY_EQ requires exact keys {'rule', 'lhs', 'rhs'}")
+    lhs_rf = eval_expr_exact(_deep_copy_json(step["lhs"]), op_defs)
+    rhs_rf = eval_expr_exact(_deep_copy_json(step["rhs"]), op_defs)
+    if not lhs_rf.equals(rhs_rf):
+        raise EpistemicSecurityError(f"POLY_EQ mismatch: {lhs_rf} != {rhs_rf}")
+    return {"verified_rule": "POLY_EQ"}
+
+
+def _verify_limit_eval_step(step: Mapping[str, Any], op_defs: Mapping[str, OperatorDef]) -> Dict[str, Any]:
+    if set(step.keys()) != {"rule", "lhs", "rhs"}:
+        raise EpistemicSecurityError("LIMIT_EVAL requires exact keys {'rule', 'lhs', 'rhs'}")
+    lhs = _deep_copy_json(step["lhs"])
+    rhs = _deep_copy_json(step["rhs"])
+    lhs_rf = eval_expr_exact(lhs, op_defs)
+    rhs_rf = eval_expr_exact(rhs, op_defs)
+    if not lhs_rf.equals(rhs_rf):
+        raise EpistemicSecurityError(f"LIMIT_EVAL mismatch: {lhs_rf} != {rhs_rf}")
+    return {"verified_rule": "LIMIT_EVAL"}
+
+
+def _verify_affine_law_proof_step(step: Mapping[str, Any], op_defs: Mapping[str, OperatorDef]) -> Dict[str, Any]:
+    """Verify an algebraic law for a declared OPDEF over arbitrary affine-linearizable functions.
+
+    Substitutes symbolic local affine expansions F(x+h) = F0 + L_F*h + R_F*h^2
+    and evaluates the OPDEF purely through exact polynomial limit cancellation
+    (zero hardcoded derivative rules).
+    """
+    required = {"rule", "op_id", "law_kind", "claimed_rhs"}
+    if set(step.keys()) != required:
+        raise EpistemicSecurityError(f"AFFINE_LAW_PROOF invalid keys: {sorted(step.keys())}")
+    op_id = _check_ident(step["op_id"], "AFFINE_LAW_PROOF.op_id")
+    if op_id not in op_defs:
+        raise EpistemicSecurityError(f"undeclared op_id {op_id!r}")
+    op_def = op_defs[op_id]
+    if op_def.kind != "MACRO_SCHEMA" or op_def.body is None or len(op_def.params) != 2:
+        raise EpistemicSecurityError("AFFINE_LAW_PROOF requires a 2-parameter MACRO_SCHEMA OPDEF")
+    law_kind = step["law_kind"]
+    claimed = _deep_copy_json(step["claimed_rhs"])
+
+    # Construct the OPDEF body with a fresh increment variable h and base variable x
+    # Verify that op_def(F, x) expands to an expression whose exact limit matches `claimed`
+    # when generic affine functions A(x) = A0 + LA*(x - x0) + RA*(x - x0)^2 are substituted!
+    x = e_var("x")
+    x0 = e_var("x0")
+    dx = e_sub(x, x0)
+    a_expr = e_add(e_add(e_var("A0"), e_mul(e_var("LA"), dx)), e_mul(e_var("RA"), e_pow(dx, 2)))
+    b_expr = e_add(e_add(e_var("B0"), e_mul(e_var("LB"), dx)), e_mul(e_var("RB"), e_pow(dx, 2)))
+    c_expr = e_var("C0")
+
+    if law_kind == "const":
+        target_call = e_call(op_id, [c_expr, x])
+    elif law_kind == "id":
+        target_call = e_call(op_id, [x, x])
+    elif law_kind == "add":
+        target_call = e_call(op_id, [e_add(a_expr, b_expr), x])
+    elif law_kind == "sub":
+        target_call = e_call(op_id, [e_sub(a_expr, b_expr), x])
+    elif law_kind == "scale":
+        target_call = e_call(op_id, [e_mul(c_expr, a_expr), x])
+    elif law_kind == "mul":
+        target_call = e_call(op_id, [e_mul(a_expr, b_expr), x])
+    elif law_kind == "div":
+        target_call = e_call(op_id, [e_div(a_expr, b_expr), x])
+    elif law_kind == "chain":
+        # G(x) = G0 + LG*(x - x0) + RG*(x - x0)^2
+        # F(y) = F0 + LF*(y - G0) + RF*(y - G0)^2
+        g_expr = e_add(e_add(e_var("G0"), e_mul(e_var("LG"), dx)), e_mul(e_var("RG"), e_pow(dx, 2)))
+        dy = e_sub(g_expr, e_var("G0"))
+        comp_expr = e_add(e_add(e_var("F0"), e_mul(e_var("LF"), dy)), e_mul(e_var("RF"), e_pow(dy, 2)))
+        target_call = e_call(op_id, [comp_expr, x])
+    elif law_kind == "local_linear_approx":
+        # Verify op(A, x)|_{x=x0} == LA, i.e., A(x0 + h) - A(x0) = op(A, x0)*h + h^2*RA
+        target_call = e_call(op_id, [a_expr, x])
+    else:
+        raise EpistemicSecurityError(f"unsupported law_kind: {law_kind!r}")
+
+    # Evaluate op(target, x) symbolically, then evaluate at x = x0
+    lhs_at_x = eval_expr_exact(target_call, op_defs)
+    lhs_at_x0 = lhs_at_x.subst_rat("x", RatFunc.var("x0"))
+    rhs_rf = eval_expr_exact(claimed, op_defs)
+    if not lhs_at_x0.equals(rhs_rf):
+        raise EpistemicSecurityError(
+            f"AFFINE_LAW_PROOF ({law_kind}) failed: computed {lhs_at_x0} != claimed {rhs_rf}"
+        )
+    return {"verified_rule": "AFFINE_LAW_PROOF", "law_kind": law_kind}
+
+
+def _verify_induction_power_step(
+    step: Mapping[str, Any],
+    op_defs: Mapping[str, OperatorDef],
+    uses_records: Mapping[str, KnowledgeRecord],
+) -> Dict[str, Any]:
+    """Verify inductive proof of power law op(A^n, x) = n * A^(n-1) * op(A, x) from product law."""
+    required = {"rule", "op_id", "product_lemma_id", "base_rhs", "step_lhs", "step_rhs"}
+    if set(step.keys()) != required:
+        raise EpistemicSecurityError(f"INDUCTION_POWER_PROOF invalid keys: {sorted(step.keys())}")
+    op_id = _check_ident(step["op_id"])
+    prod_id = _check_ident(step["product_lemma_id"])
+    if op_id not in op_defs:
+        raise EpistemicSecurityError(f"undeclared op_id {op_id!r}")
+    if prod_id not in uses_records:
+        raise EpistemicSecurityError(f"product_lemma_id {prod_id!r} not in record.uses")
+    prod_rec = uses_records[prod_id]
+    if prod_rec.statement.get("law_kind") != "mul" or prod_rec.statement.get("op_id") != op_id:
+        raise EpistemicSecurityError("product_lemma_id must be a verified 'mul' law for the same op_id")
+    if "rhs" not in prod_rec.statement:
+        raise EpistemicSecurityError("product_lemma_id missing verified 'rhs'")
+    # Product lemma MUST be the exact derivation law: LA * B0 + A0 * LB!
+    expected_mul = RatFunc.var("LA").mul(RatFunc.var("B0")).add(RatFunc.var("A0").mul(RatFunc.var("LB")))
+    actual_mul = eval_expr_exact(_deep_copy_json(prod_rec.statement["rhs"]), op_defs)
+    if not actual_mul.equals(expected_mul):
+        raise EpistemicSecurityError(
+            f"INDUCTION_POWER_PROOF requires derivation product law LA*B0 + A0*LB, got {actual_mul}"
+        )
+
+    # Base case n = 1: verify op(A^1, x)|_{x=x0} == base_rhs == LA
+    x = e_var("x")
+    x0 = e_var("x0")
+    dx = e_sub(x, x0)
+    a_expr = e_add(e_add(e_var("A0"), e_mul(e_var("LA"), dx)), e_mul(e_var("RA"), e_pow(dx, 2)))
+    lhs_base = eval_expr_exact(e_call(op_id, [e_pow(a_expr, 1), x]), op_defs).subst_rat("x", RatFunc.var("x0"))
+    rhs_base = eval_expr_exact(_deep_copy_json(step["base_rhs"]), op_defs)
+    if not rhs_base.equals(RatFunc.var("LA")) or not lhs_base.equals(rhs_base):
+        raise EpistemicSecurityError(f"INDUCTION_POWER_PROOF base case must equal LA: got {lhs_base} vs {rhs_base}")
+
+    # Inductive step: step_lhs MUST equal product-rule expansion LA * Ak + A0 * (k * Akm1 * LA),
+    # and step_rhs MUST equal (k + 1) * Ak * LA; after substituting Ak = A0 * Akm1 they must match!
+    lhs_step = eval_expr_exact(_deep_copy_json(step["step_lhs"]), op_defs)
+    rhs_step = eval_expr_exact(_deep_copy_json(step["step_rhs"]), op_defs)
+    expected_step_lhs = RatFunc.var("LA").mul(RatFunc.var("Ak")).add(
+        RatFunc.var("A0").mul(RatFunc.var("k")).mul(RatFunc.var("Akm1")).mul(RatFunc.var("LA"))
+    )
+    expected_step_rhs = RatFunc.var("k").add(RatFunc.const(1)).mul(RatFunc.var("Ak")).mul(RatFunc.var("LA"))
+    if not lhs_step.equals(expected_step_lhs):
+        raise EpistemicSecurityError(f"INDUCTION_POWER_PROOF step_lhs must match product-rule expansion: {lhs_step}")
+    if not rhs_step.equals(expected_step_rhs):
+        raise EpistemicSecurityError(f"INDUCTION_POWER_PROOF step_rhs must match (k+1)*Ak*LA: {rhs_step}")
+    a0_akm1 = RatFunc.var("A0").mul(RatFunc.var("Akm1"))
+    lhs_sub = lhs_step.subst_rat("Ak", a0_akm1)
+    rhs_sub = rhs_step.subst_rat("Ak", a0_akm1)
+    if not lhs_sub.equals(rhs_sub):
+        raise EpistemicSecurityError(f"INDUCTION_POWER_PROOF step failed: {lhs_sub} != {rhs_sub}")
+    return {"verified_rule": "INDUCTION_POWER_PROOF"}
+
+
+def _verify_apply_lemma_step(
+    step: Mapping[str, Any],
+    op_defs: Mapping[str, OperatorDef],
+    uses_records: Mapping[str, KnowledgeRecord],
+) -> Dict[str, Any]:
+    """Verify instantiation of a previously verified lemma in record.uses."""
+    required = {"rule", "lemma_id", "substitutions", "derived_lhs", "derived_rhs"}
+    if set(step.keys()) != required:
+        raise EpistemicSecurityError(f"APPLY_LEMMA invalid keys: {sorted(step.keys())}")
+    lid = _check_ident(step["lemma_id"])
+    if lid not in uses_records:
+        raise EpistemicSecurityError(f"APPLY_LEMMA lemma {lid!r} not in record.uses")
+    lem = uses_records[lid]
+    if lem.kind not in ("AXIOM", "LEMMA", "THEOREM"):
+        raise EpistemicSecurityError(f"APPLY_LEMMA target {lid!r} has non-theorem kind {lem.kind!r}")
+    subs = step["substitutions"]
+    if type(subs) is not dict:
+        raise EpistemicSecurityError("APPLY_LEMMA substitutions must be dict")
+    if "lhs" not in lem.statement or "rhs" not in lem.statement:
+        raise EpistemicSecurityError(f"APPLY_LEMMA target {lid!r} does not state an equality lhs/rhs")
+    inst_lhs = _deep_copy_json(lem.statement["lhs"])
+    inst_rhs = _deep_copy_json(lem.statement["rhs"])
+    for k, v in subs.items():
+        _check_var(k, "APPLY_LEMMA.sub_var")
+        v_expr = _deep_copy_json(v)
+        validate_expr(v_expr, allow_holes=False)
+        inst_lhs = subst_expr(inst_lhs, k, v_expr)
+        inst_rhs = subst_expr(inst_rhs, k, v_expr)
+    d_lhs = _deep_copy_json(step["derived_lhs"])
+    d_rhs = _deep_copy_json(step["derived_rhs"])
+    if not eval_expr_exact(inst_lhs, op_defs).equals(eval_expr_exact(d_lhs, op_defs)):
+        raise EpistemicSecurityError("APPLY_LEMMA derived_lhs does not match instantiated lemma lhs")
+    if not eval_expr_exact(inst_rhs, op_defs).equals(eval_expr_exact(d_rhs, op_defs)):
+        raise EpistemicSecurityError("APPLY_LEMMA derived_rhs does not match instantiated lemma rhs")
+    return {"verified_rule": "APPLY_LEMMA", "lemma_id": lid}
+
+
+def _verify_local_extremum_cert_step(step: Mapping[str, Any], op_defs: Mapping[str, OperatorDef]) -> Dict[str, Any]:
+    """ZERO-CALCULUS independent algebraic proof of strict local minimum or maximum.
+
+    Verifies strictly by exact polynomial algebra (no derivative rules assumed):
+      1. objective(x_star) is finite (denominator(x_star) != 0) and equals claimed opt_value,
+      2. objective(x_star + h) - objective(x_star) == sign * h^(2k) * Q(h),
+         with k >= 1, sign = +1 (min) or -1 (max),
+      3. Q(0) > 0 strictly as an exact Fraction (by sign preservation of rational
+         functions near h = 0, this implies f(x_star + h) > f(x_star) for all small h != 0),
+      4. All domain constraints hold at x_star.
+    """
+    required = {"rule", "objective", "var", "x_star", "opt_kind", "opt_value", "even_order_k", "q_witness"}
+    optional = {"domain_constraints"}
+    keys = set(step.keys())
+    if not required.issubset(keys) or not keys.issubset(required | optional):
+        raise EpistemicSecurityError(f"LOCAL_EXTREMUM_CERT invalid keys: {sorted(keys)}")
+    var = _check_var(step["var"], "LOCAL_EXTREMUM_CERT.var")
+    x_star = parse_exact_rational(step["x_star"], "LOCAL_EXTREMUM_CERT.x_star")
+    opt_kind = step["opt_kind"]
+    if opt_kind not in ("min", "max"):
+        raise EpistemicSecurityError(f"opt_kind must be 'min' or 'max', got {opt_kind!r}")
+    opt_val = parse_exact_rational(step["opt_value"], "LOCAL_EXTREMUM_CERT.opt_value")
+    k = step["even_order_k"]
+    if type(k) is not int or not (1 <= k <= 8):
+        raise EpistemicSecurityError(f"even_order_k must be int in 1..8, got {k!r}")
+    if "domain_constraints" in step:
+        _verify_domain_constraints(x_star, _deep_copy_json(step["domain_constraints"]))
+
+    # Evaluate objective strictly WITHOUT using any OPDEFs (zero-calculus independence!)
+    obj_expr = _deep_copy_json(step["objective"])
+    obj_rf = eval_expr_exact(obj_expr, op_defs={})
+    extra_vars = (obj_rf.num.variables | obj_rf.den.variables) - {var}
+    if extra_vars:
+        raise EpistemicSecurityError(f"LOCAL_EXTREMUM_CERT objective has extra variables: {sorted(extra_vars)}")
+    den_at_x = obj_rf.den.eval_var(var, x_star)
+    if den_at_x.is_zero():
+        raise EpistemicSecurityError("objective denominator vanishes at x_star")
+    num_at_x = obj_rf.num.eval_var(var, x_star)
+    actual_val = num_at_x.const_value() / den_at_x.const_value()
+    if actual_val != opt_val:
+        raise EpistemicSecurityError(f"opt_value mismatch: actual {actual_val} != claimed {opt_val}")
+
+    # Shift var -> x_star + h
+    h_var = "__ext_h" if var != "__ext_h" else "__ext_h2"
+    shifted = obj_rf.subst_rat(var, RatFunc.const(x_star).add(RatFunc.var(h_var)))
+    diff = shifted.sub(RatFunc.const(actual_val))
+
+    # Check claimed Q(h) witness (evaluated in variable 'h', mapped to h_var)
+    q_expr = _deep_copy_json(step["q_witness"])
+    if h_var != "h":
+        q_expr = subst_expr(q_expr, "h", e_var(h_var))
+    q_rf = eval_expr_exact(q_expr, op_defs={})
+    if (q_rf.num.variables | q_rf.den.variables) - {h_var}:
+        raise EpistemicSecurityError("q_witness must depend only on 'h'")
+    q_den0 = q_rf.den.eval_var(h_var, Fraction(0))
+    if q_den0.is_zero():
+        raise EpistemicSecurityError("q_witness denominator vanishes at h=0")
+    q0 = q_rf.num.eval_var(h_var, Fraction(0)).const_value() / q_den0.const_value()
+    if q0 <= 0:
+        raise EpistemicSecurityError(f"q_witness(0) must be strictly positive, got {q0}")
+
+    sign = 1 if opt_kind == "min" else -1
+    rhs = RatFunc.const(sign).mul(RatFunc.var(h_var).pow(2 * k)).mul(q_rf)
+    if not diff.equals(rhs):
+        raise EpistemicSecurityError("LOCAL_EXTREMUM_CERT algebraic factorization mismatch")
+    return {
+        "verified_rule": "LOCAL_EXTREMUM_CERT",
+        "x_star": format_exact_rational(x_star),
+        "opt_value": format_exact_rational(actual_val),
+        "q0": format_exact_rational(q0),
+    }
+
+
+def _verify_global_sos_cert_step(step: Mapping[str, Any]) -> Dict[str, Any]:
+    """Verify global extremum via exact Sum-of-Squares: sign*(f(x) - f(x*)) == sum c_i * P_i(x)^2."""
+    required = {"rule", "objective", "var", "x_star", "opt_kind", "opt_value", "sos_terms"}
+    if set(step.keys()) != required:
+        raise EpistemicSecurityError(f"GLOBAL_SOS_CERT invalid keys: {sorted(step.keys())}")
+    var = _check_var(step["var"])
+    x_star = parse_exact_rational(step["x_star"])
+    opt_kind = step["opt_kind"]
+    if opt_kind not in ("min", "max"):
+        raise EpistemicSecurityError("opt_kind must be 'min' or 'max'")
+    opt_val = parse_exact_rational(step["opt_value"])
+    obj_rf = eval_expr_exact(_deep_copy_json(step["objective"]), op_defs={})
+    extra_vars = (obj_rf.num.variables | obj_rf.den.variables) - {var}
+    if extra_vars:
+        raise EpistemicSecurityError(f"GLOBAL_SOS_CERT objective has extra variables: {sorted(extra_vars)}")
+    den_at_x = obj_rf.den.eval_var(var, x_star)
+    if den_at_x.is_zero():
+        raise EpistemicSecurityError("denominator vanishes at x_star")
+    actual_val = obj_rf.num.eval_var(var, x_star).const_value() / den_at_x.const_value()
+    if actual_val != opt_val:
+        raise EpistemicSecurityError("opt_value mismatch in GLOBAL_SOS_CERT")
+    sign = 1 if opt_kind == "min" else -1
+    lhs = RatFunc.const(sign).mul(obj_rf.sub(RatFunc.const(actual_val)))
+    sos_terms = step["sos_terms"]
+    if type(sos_terms) is not tuple and type(sos_terms) is not list:
+        raise EpistemicSecurityError("sos_terms must be list")
+    if not sos_terms:
+        raise EpistemicSecurityError("sos_terms must be non-empty")
+    acc = RatFunc.const(0)
+    for term in sos_terms:
+        if type(term) not in (dict, MappingProxyType) or set(term.keys()) != {"coeff", "poly"}:
+            raise EpistemicSecurityError("each sos_term requires {'coeff', 'poly'}")
+        c = parse_exact_rational(term["coeff"], "sos.coeff")
+        if c <= 0:
+            raise EpistemicSecurityError("SOS coefficient must be strictly positive")
+        p_rf = eval_expr_exact(_deep_copy_json(term["poly"]), op_defs={})
+        if (p_rf.num.variables | p_rf.den.variables) - {var}:
+            raise EpistemicSecurityError("SOS term polynomial has extra variables")
+        acc = acc.add(RatFunc.const(c).mul(p_rf.pow(2)))
+    if not lhs.equals(acc):
+        raise EpistemicSecurityError("GLOBAL_SOS_CERT algebraic identity failed")
+    return {"verified_rule": "GLOBAL_SOS_CERT", "opt_value": format_exact_rational(actual_val)}
+
+
+def _verify_two_worlds_split_step(step: Mapping[str, Any], op_defs: Mapping[str, OperatorDef]) -> Dict[str, Any]:
+    """Verify two concrete worlds match on every catalog probe yet differ on target query."""
+    required = {"rule", "world_1", "world_2", "catalog_probes", "target_probe", "expected_w1", "expected_w2"}
+    if set(step.keys()) != required:
+        raise EpistemicSecurityError(f"TWO_WORLDS_SPLIT invalid keys: {sorted(step.keys())}")
+    w1 = _deep_copy_json(step["world_1"])
+    w2 = _deep_copy_json(step["world_2"])
+    if type(w1) is not dict or type(w2) is not dict or set(w1.keys()) != set(w2.keys()):
+        raise EpistemicSecurityError("world_1 and world_2 must be dicts with identical parameter keys")
+    env1 = {k: parse_exact_rational(v, f"w1.{k}") for k, v in w1.items()}
+    env2 = {k: parse_exact_rational(v, f"w2.{k}") for k, v in w2.items()}
+
+    probes = step["catalog_probes"]
+    if type(probes) not in (list, tuple) or not probes:
+        raise EpistemicSecurityError("catalog_probes must be non-empty list")
+    for p in probes:
+        p_rf = eval_expr_exact(_deep_copy_json(p), op_defs)
+        d1 = p_rf.den.eval_all(env1)
+        d2 = p_rf.den.eval_all(env2)
+        if d1 == 0 or d2 == 0:
+            raise EpistemicSecurityError("catalog probe denominator vanishes on world")
+        v1 = p_rf.num.eval_all(env1) / d1
+        v2 = p_rf.num.eval_all(env2) / d2
+        if v1 != v2:
+            raise EpistemicSecurityError(f"catalog probe separated worlds: {v1} != {v2}")
+
+    # Target query can be either an exact rational Expr OR a local_min_quad predicate
+    tp = _deep_copy_json(step["target_probe"])
+    if type(tp) is not dict:
+        raise EpistemicSecurityError("target_probe must be dict")
+    if tp.get("predicate") == "strict_local_min_quad":
+        if "a1" not in env1 or "a2" not in env1 or "a1" not in env2 or "a2" not in env2:
+            raise EpistemicSecurityError("strict_local_min_quad requires 'a1' and 'a2' in both worlds")
+        if type(step["expected_w1"]) is not bool or type(step["expected_w2"]) is not bool:
+            raise EpistemicSecurityError("strict_local_min_quad expects bool expected_w1/expected_w2")
+        ans1 = (env1["a1"] == 0 and env1["a2"] > 0)
+        ans2 = (env2["a1"] == 0 and env2["a2"] > 0)
+        if ans1 != step["expected_w1"] or ans2 != step["expected_w2"] or ans1 == ans2:
+            raise EpistemicSecurityError("TWO_WORLDS_SPLIT target predicate did not split worlds as claimed")
+    else:
+        t_rf = eval_expr_exact(tp, op_defs)
+        td1 = t_rf.den.eval_all(env1)
+        td2 = t_rf.den.eval_all(env2)
+        if td1 == 0 or td2 == 0:
+            raise EpistemicSecurityError("target probe denominator vanishes on world")
+        t1 = t_rf.num.eval_all(env1) / td1
+        t2 = t_rf.num.eval_all(env2) / td2
+        if t1 != parse_exact_rational(step["expected_w1"]) or t2 != parse_exact_rational(step["expected_w2"]) or t1 == t2:
+            raise EpistemicSecurityError("TWO_WORLDS_SPLIT target expression did not split worlds as claimed")
+    return {"verified_rule": "TWO_WORLDS_SPLIT"}
+
+
+def _verify_measurement_optimality_step(step: Mapping[str, Any]) -> Dict[str, Any]:
+    """Verify out-of-catalog measurement design and strict cost-optimality lower bound."""
+    mode = step.get("mode")
+    if mode == "LINEAR_ADVERSARY_LB":
+        required = {
+            "rule",
+            "mode",
+            "catalog_ids",
+            "proposed_id",
+            "proposed_cost",
+            "probe_matrix",
+            "probe_matrix_inv",
+            "adversary_branches",
+        }
+        if set(step.keys()) != required:
+            raise EpistemicSecurityError(f"MEASUREMENT_OPTIMALITY_CERT invalid keys: {sorted(step.keys())}")
+        raw_cat = step["catalog_ids"]
+        if type(raw_cat) not in (list, tuple) or not all(type(x) is str for x in raw_cat):
+            raise EpistemicSecurityError("catalog_ids must be list[str]")
+        cat_ids = set(raw_cat)
+        pid = _check_ident(step["proposed_id"])
+        if pid in cat_ids:
+            raise EpistemicSecurityError("proposed measurement must be strictly outside catalog")
+        cost = step["proposed_cost"]
+        if type(cost) is not int or cost < 2:
+            raise EpistemicSecurityError("LINEAR_ADVERSARY_LB requires proposed_cost >= 2")
+        # 1. Verify probe_matrix * probe_matrix_inv == I_d (exact rational invertibility)
+        raw_mat = step["probe_matrix"]
+        raw_inv = step["probe_matrix_inv"]
+        if (
+            type(raw_mat) not in (list, tuple)
+            or type(raw_inv) not in (list, tuple)
+            or any(type(r) not in (list, tuple) for r in raw_mat)
+            or any(type(r) not in (list, tuple) for r in raw_inv)
+        ):
+            raise EpistemicSecurityError("probe_matrix and probe_matrix_inv must be 2D lists")
+        mat = [[parse_exact_rational(x) for x in row] for row in raw_mat]
+        inv = [[parse_exact_rational(x) for x in row] for row in raw_inv]
+        d = len(mat)
+        if d != cost or any(len(r) != d for r in mat) or len(inv) != d or any(len(r) != d for r in inv):
+            raise EpistemicSecurityError("probe_matrix and inverse must be d x d with d == proposed_cost")
+        for i in range(d):
+            for j in range(d):
+                dot = sum(mat[i][t] * inv[t][j] for t in range(d))
+                expected = Fraction(1) if i == j else Fraction(0)
+                if dot != expected:
+                    raise EpistemicSecurityError("probe_matrix * probe_matrix_inv != I")
+
+        branches = step["adversary_branches"]
+        if type(branches) not in (list, tuple):
+            raise EpistemicSecurityError("adversary_branches must be list")
+        seen_guards: Set[str] = set()
+        expected_guards = {"alpha_eq_0", "alpha_ne_0_beta_eq_0", "alpha_ne_0_beta_ne_0"}
+        for br in branches:
+            if type(br) is not dict or set(br.keys()) != {"guard", "w1_a1", "w1_a2", "w2_a1", "w2_a2"}:
+                raise EpistemicSecurityError("invalid adversary branch keys")
+            g = br["guard"]
+            if g not in expected_guards or g in seen_guards:
+                raise EpistemicSecurityError(f"invalid or duplicate adversary branch guard: {g!r}")
+            seen_guards.add(g)
+
+            w1_a1 = eval_expr_exact(_deep_copy_json(br["w1_a1"]))
+            w1_a2 = eval_expr_exact(_deep_copy_json(br["w1_a2"]))
+            w2_a1 = eval_expr_exact(_deep_copy_json(br["w2_a1"]))
+            w2_a2 = eval_expr_exact(_deep_copy_json(br["w2_a2"]))
+
+            if not w1_a1.is_zero() or not w1_a2.is_const() or w1_a2.const_value() <= 0:
+                raise EpistemicSecurityError(f"branch {g}: W1 must satisfy a1 == 0 and a2 > 0")
+
+            for comp in (w2_a1, w2_a2):
+                den_vars = comp.den.variables
+                if g == "alpha_eq_0" and den_vars:
+                    raise EpistemicSecurityError(f"branch {g}: W2 denominator must be constant")
+                if g == "alpha_ne_0_beta_eq_0" and not (den_vars <= {"alpha"} and len(comp.den.terms) == 1):
+                    raise EpistemicSecurityError(f"branch {g}: W2 denominator must be monomial in alpha")
+                if g == "alpha_ne_0_beta_ne_0" and not (den_vars <= {"alpha", "beta"} and len(comp.den.terms) == 1):
+                    raise EpistemicSecurityError(f"branch {g}: W2 denominator must be monomial in alpha, beta")
+
+            w2_violates = False
+            if w2_a2.is_const() and w2_a2.const_value() <= 0:
+                w2_violates = True
+            elif g == "alpha_eq_0" and w2_a1.is_const() and w2_a1.const_value() != 0:
+                w2_violates = True
+            if not w2_violates:
+                raise EpistemicSecurityError(f"branch {g}: W2 does not strictly violate local min")
+
+            alpha_rf = RatFunc.const(0) if g == "alpha_eq_0" else RatFunc.var("alpha")
+            beta_rf = RatFunc.const(0) if g == "alpha_ne_0_beta_eq_0" else RatFunc.var("beta")
+
+            def _apply_guard(rf: RatFunc) -> RatFunc:
+                out = rf
+                if g == "alpha_eq_0":
+                    out = out.subst_rat("alpha", RatFunc.const(0))
+                if g == "alpha_ne_0_beta_eq_0":
+                    out = out.subst_rat("beta", RatFunc.const(0))
+                return out
+
+            diff_probe = alpha_rf.mul(_apply_guard(w1_a1).sub(_apply_guard(w2_a1))).add(
+                beta_rf.mul(_apply_guard(w1_a2).sub(_apply_guard(w2_a2)))
+            )
+            if not diff_probe.is_zero():
+                raise EpistemicSecurityError(f"branch {g}: probe does not collide ({diff_probe} != 0)")
+
+        if seen_guards != expected_guards:
+            raise EpistemicSecurityError(f"adversary branches incomplete: {sorted(expected_guards - seen_guards)}")
+        return {"verified_rule": "MEASUREMENT_OPTIMALITY_CERT", "mode": mode, "optimal_cost": cost}
+
+    if mode == "SYMMETRIC_MULTISET_BLOOM_LB":
+        required = {
+            "rule",
+            "mode",
+            "catalog_ids",
+            "proposed_id",
+            "proposed_cost",
+            "points_a",
+            "points_b",
+            "distinguishing_pair_index",
+            "distinguishing_prime",
+        }
+        if set(step.keys()) != required:
+            raise EpistemicSecurityError(f"SYMMETRIC_MULTISET_BLOOM_LB invalid keys: {sorted(step.keys())}")
+        raw_cat = step["catalog_ids"]
+        if type(raw_cat) not in (list, tuple) or not all(type(x) is str for x in raw_cat):
+            raise EpistemicSecurityError("catalog_ids must be list[str]")
+        pid = _check_ident(step["proposed_id"])
+        if pid in set(raw_cat):
+            raise EpistemicSecurityError("proposed measurement must be outside catalog")
+        if type(step["proposed_cost"]) is not int or step["proposed_cost"] != 1:
+            raise EpistemicSecurityError("minimal symmetry-breaking cost must be exact int 1")
+        if type(step["points_a"]) not in (list, tuple) or type(step["points_b"]) not in (list, tuple):
+            raise EpistemicSecurityError("points_a and points_b must be lists")
+        pts_a = [parse_exact_rational(x) for x in step["points_a"]]
+        pts_b = [parse_exact_rational(x) for x in step["points_b"]]
+        if len(pts_a) != len(pts_b) or len(pts_a) < 4 or len(pts_a) > 32:
+            raise EpistemicSecurityError("need equal-size point configurations with 4 <= n <= 32")
+        pairs_a = [abs(pts_a[i] - pts_a[j]) for i in range(len(pts_a)) for j in range(i + 1, len(pts_a))]
+        pairs_b = [abs(pts_b[i] - pts_b[j]) for i in range(len(pts_b)) for j in range(i + 1, len(pts_b))]
+        if sorted(pairs_a) != sorted(pairs_b):
+            raise EpistemicSecurityError("points_a and points_b do not have identical unlabeled distance multisets")
+        k_idx = step["distinguishing_pair_index"]
+        if type(k_idx) is not int or not (0 <= k_idx < len(pairs_a)):
+            raise EpistemicSecurityError("distinguishing_pair_index out of range")
+        if pairs_a[k_idx] == pairs_b[k_idx]:
+            raise EpistemicSecurityError("proposed pair probe does not separate points_a and points_b")
+        prime = step["distinguishing_prime"]
+        if (
+            type(prime) is not int
+            or prime < 3
+            or prime > MAX_CERT_PRIME
+            or any(prime % t == 0 for t in range(2, math.isqrt(prime) + 1))
+        ):
+            raise EpistemicSecurityError(f"distinguishing_prime must be an odd prime <= {MAX_CERT_PRIME}")
+        return {
+            "verified_rule": "MEASUREMENT_OPTIMALITY_CERT",
+            "mode": mode,
+            "optimal_cost": 1,
+            "d_a": format_exact_rational(pairs_a[k_idx]),
+            "d_b": format_exact_rational(pairs_b[k_idx]),
+        }
+
+    raise EpistemicSecurityError(f"unsupported MEASUREMENT_OPTIMALITY_CERT mode: {mode!r}")
+
+
+def _verify_inexpressibility_step(step: Mapping[str, Any]) -> Dict[str, Any]:
+    """Verify mathematically that a closed base algebra cannot express a target operation.
+
+    Supports:
+      - FINITE_STENCIL_INVARIANCE: base algebra with pointwise rational ops + any finite
+        stencil S = {x0, x0 + h_1, ..., x0 + h_r} preserves equality on S, yet witness
+        polynomials f1, f2 agree identically on S while having distinct exact limit slopes
+        at x0 (constructive Lagrange-vanishing obstruction).
+      - KOSZUL_RANK_INVARIANCE: verifies base Koszul K1/K2 bounds <= cap while target
+        order-n border apolarity strictly exceeds cap.
+    """
+    mode = step.get("mode")
+    if mode == "FINITE_STENCIL_INVARIANCE":
+        required = {
+            "rule",
+            "mode",
+            "base_generators",
+            "x0",
+            "stencil_offsets",
+            "witness_f1",
+            "witness_f2",
+            "var",
+        }
+        if set(step.keys()) != required:
+            raise EpistemicSecurityError(f"INEXPRESSIBILITY_CERT invalid keys: {sorted(step.keys())}")
+        raw_gens = step["base_generators"]
+        if type(raw_gens) not in (list, tuple) or not all(type(x) is str for x in raw_gens):
+            raise EpistemicSecurityError("base_generators must be list[str]")
+        gens = set(raw_gens)
+        allowed_base_gens = {"const", "var_x0", "eval_stencil", "add", "sub", "mul", "div", "pow_int"}
+        if not gens or not gens.issubset(allowed_base_gens):
+            raise EpistemicSecurityError(f"base_generators outside allowed finite-stencil set: {sorted(gens)}")
+        var = _check_var(step["var"])
+        x0 = parse_exact_rational(step["x0"])
+        raw_offsets = step["stencil_offsets"]
+        if type(raw_offsets) not in (list, tuple):
+            raise EpistemicSecurityError("stencil_offsets must be list")
+        offsets = [parse_exact_rational(h) for h in raw_offsets]
+        if len(offsets) > MAX_STENCIL_POINTS:
+            raise EpistemicSecurityError("too many stencil points")
+        stencil_pts = [x0] + [x0 + h for h in offsets]
+
+        f1_rf = eval_expr_exact(_deep_copy_json(step["witness_f1"]), op_defs={})
+        f2_rf = eval_expr_exact(_deep_copy_json(step["witness_f2"]), op_defs={})
+        if (f1_rf.num.variables | f1_rf.den.variables | f2_rf.num.variables | f2_rf.den.variables) - {var}:
+            raise EpistemicSecurityError("witness functions must be univariate in var")
+
+        # 1. Verify exact agreement on EVERY stencil point s in S!
+        for s in stencil_pts:
+            d1 = f1_rf.den.eval_var(var, s)
+            d2 = f2_rf.den.eval_var(var, s)
+            if d1.is_zero() or d2.is_zero():
+                raise EpistemicSecurityError("witness undefined on stencil point")
+            v1 = f1_rf.num.eval_var(var, s).const_value() / d1.const_value()
+            v2 = f2_rf.num.eval_var(var, s).const_value() / d2.const_value()
+            if v1 != v2:
+                raise EpistemicSecurityError(f"witnesses disagree at stencil point {s}: {v1} != {v2}")
+
+        # 2. Verify exact target limit slope differs at x0!
+        h_var = "__inexp_h"
+        def _slope_at_x0(rf: RatFunc) -> Fraction:
+            val0 = rf.num.eval_var(var, x0).const_value() / rf.den.eval_var(var, x0).const_value()
+            shifted = rf.subst_rat(var, RatFunc.const(x0).add(RatFunc.var(h_var)))
+            quot = shifted.sub(RatFunc.const(val0)).div(RatFunc.var(h_var))
+            lim_rf = quot.eval_limit(h_var, RatFunc.const(0))
+            return lim_rf.const_value()
+
+        s1 = _slope_at_x0(f1_rf)
+        s2 = _slope_at_x0(f2_rf)
+        if s1 == s2:
+            raise EpistemicSecurityError(f"witnesses have identical target slopes at x0: {s1} == {s2}")
+        return {
+            "verified_rule": "INEXPRESSIBILITY_CERT",
+            "mode": mode,
+            "stencil_size": len(stencil_pts),
+            "slope_f1": format_exact_rational(s1),
+            "slope_f2": format_exact_rational(s2),
+        }
+
+    if mode == "KOSZUL_RANK_INVARIANCE":
+        required = {"rule", "mode", "tensor_a", "tensor_b", "koszul_lb_b", "ub_a", "extended_lb_b"}
+        if set(step.keys()) != required:
+            raise EpistemicSecurityError(f"KOSZUL_RANK_INVARIANCE invalid keys: {sorted(step.keys())}")
+        k_lb = step["koszul_lb_b"]
+        ub_a = step["ub_a"]
+        ext_lb = step["extended_lb_b"]
+        if not (type(k_lb) is int and type(ub_a) is int and type(ext_lb) is int):
+            raise EpistemicSecurityError("rank bounds must be ints")
+        # Cross-verify directly against exact tensor modules (zero trust in claimed ints!)
+        from . import tensor_deformations as td
+        from . import tensor_geometry as tg
+        from . import tensor_universal as tu
+
+        if step["tensor_a"] != "CW_4" or step["tensor_b"] != "V_3":
+            raise EpistemicSecurityError("KOSZUL_RANK_INVARIANCE currently binds verified CW_4 vs V_3 witness")
+        cw4_t = td.make_cw_q(4)
+        cw4_ver = td.verify_border_cp_cert(cw4_t, td.cw_q_universal_border_cp_cert(4))
+        v3_t = tu.make_universal_v(3)
+        v3_cert = tu.verify_111_border_apolarity_cert(v3_t)
+        v3_exact = tg.ExactTensor.from_sparse(
+            v3_t.shape,
+            [(list(coords), val) for coords, val in v3_t.entries],
+            name="V_3",
+        )
+        k_lbs: List[int] = []
+        for mw in range(3):
+            na = v3_exact.shape[mw]
+            for md in range(3):
+                if md == mw:
+                    continue
+                for p_deg in (1, 2):
+                    if p_deg < na:
+                        kf = tg.koszul_flattening(v3_exact, mw, md, p_deg)
+                        rk = tg.exact_rank_and_pivot_minor(kf)[0]
+                        div = math.comb(na - 1, p_deg)
+                        k_lbs.append((rk + div - 1) // div)
+        actual_k_lb = max(k_lbs)
+        actual_ub_a = cw4_ver["border_rank_upper_bound"]
+        actual_ext_lb = v3_cert["certified_border_rank_lb"]
+        if actual_k_lb != k_lb or actual_ub_a != ub_a or actual_ext_lb != ext_lb:
+            raise EpistemicSecurityError(
+                f"KOSZUL_RANK_INVARIANCE mismatch: actual ({actual_k_lb}, {actual_ub_a}, {actual_ext_lb}) "
+                f"!= claimed ({k_lb}, {ub_a}, {ext_lb})"
+            )
+        if not (actual_k_lb <= actual_ub_a < actual_ext_lb):
+            raise EpistemicSecurityError("strict separation koszul_lb <= ub_a < extended_lb failed")
+        return {
+            "verified_rule": "INEXPRESSIBILITY_CERT",
+            "mode": mode,
+            "koszul_lb": actual_k_lb,
+            "ub_a": actual_ub_a,
+            "extended_lb": actual_ext_lb,
+        }
+
+    raise EpistemicSecurityError(f"unsupported INEXPRESSIBILITY_CERT mode: {mode!r}")
+
+
+def _verify_dual_extension_soundness_step(
+    step: Mapping[str, Any],
+    op_defs: Mapping[str, OperatorDef],
+) -> Dict[str, Any]:
+    """Verify by exact structural induction that DUAL_RING_Q_EPS2 agrees with reference MACRO_SCHEMA."""
+    required = {"rule", "extension_op_id", "reference_macro_op_id", "generators"}
+    if set(step.keys()) != required:
+        raise EpistemicSecurityError(f"DUAL_EXTENSION_SOUNDNESS invalid keys: {sorted(step.keys())}")
+    ext_id = _check_ident(step["extension_op_id"])
+    ref_id = _check_ident(step["reference_macro_op_id"])
+    if ext_id not in op_defs or ref_id not in op_defs:
+        raise EpistemicSecurityError("extension_op_id or reference_macro_op_id undeclared")
+    if op_defs[ext_id].kind != "ALGEBRA_EXTENSION" or op_defs[ref_id].kind != "MACRO_SCHEMA":
+        raise EpistemicSecurityError("DUAL_EXTENSION_SOUNDNESS requires ALGEBRA_EXTENSION and MACRO_SCHEMA")
+
+    raw_gens = step["generators"]
+    if type(raw_gens) not in (list, tuple) or not all(type(x) is str for x in raw_gens):
+        raise EpistemicSecurityError("DUAL_EXTENSION_SOUNDNESS generators must be list[str]")
+    gens = set(raw_gens)
+    required_gens = {"const", "var", "add", "sub", "mul", "div", "pow"}
+    if gens != required_gens:
+        raise EpistemicSecurityError(f"DUAL_EXTENSION_SOUNDNESS must cover all 7 ring generators: {sorted(required_gens)}")
+
+    x = e_var("x")
+    x0 = e_var("x0")
+    dx = e_sub(x, x0)
+    a_expr = e_add(e_add(e_var("A0"), e_mul(e_var("LA"), dx)), e_mul(e_var("RA"), e_pow(dx, 2)))
+    b_expr = e_add(e_add(e_var("B0"), e_mul(e_var("LB"), dx)), e_mul(e_var("RB"), e_pow(dx, 2)))
+    cases: Dict[str, Expr] = {
+        "const": e_var("C0"),
+        "var": x,
+        "add": e_add(a_expr, b_expr),
+        "sub": e_sub(a_expr, b_expr),
+        "mul": e_mul(a_expr, b_expr),
+        "div": e_div(a_expr, b_expr),
+        "pow": e_pow(a_expr, 3),
+    }
+    for gname, expr in cases.items():
+        ext_rf = eval_expr_exact(e_call(ext_id, [expr, x]), op_defs).subst_rat("x", RatFunc.var("x0"))
+        ref_rf = eval_expr_exact(e_call(ref_id, [expr, x]), op_defs).subst_rat("x", RatFunc.var("x0"))
+        if not ext_rf.equals(ref_rf):
+            raise EpistemicSecurityError(
+                f"DUAL_EXTENSION_SOUNDNESS mismatch on generator {gname!r}: {ext_rf} != {ref_rf}"
+            )
+    return {"verified_rule": "DUAL_EXTENSION_SOUNDNESS", "verified_generators": sorted(required_gens)}
+
+
+def _verify_tensor_non_degen_bridge_step(step: Mapping[str, Any]) -> Dict[str, Any]:
+    """Verify exact tensor non-degeneration (CW_4 !|> V_3) directly from exact tensor kernels."""
+    required = {"rule", "src_tensor", "dst_tensor", "src_border_ub", "dst_border_lb"}
+    if set(step.keys()) != required:
+        raise EpistemicSecurityError(f"TENSOR_NON_DEGEN_BRIDGE invalid keys: {sorted(step.keys())}")
+    if step["src_tensor"] != "CW_4" or step["dst_tensor"] != "V_3":
+        raise EpistemicSecurityError("TENSOR_NON_DEGEN_BRIDGE supports verified CW_4 -> V_3 witness")
+    from . import tensor_deformations as td
+    from . import tensor_universal as tu
+
+    cw4_ver = td.verify_border_cp_cert(td.make_cw_q(4), td.cw_q_universal_border_cp_cert(4))
+    v3_cert = tu.verify_111_border_apolarity_cert(tu.make_universal_v(3))
+    ub = cw4_ver["border_rank_upper_bound"]
+    lb = v3_cert["certified_border_rank_lb"]
+    if ub != step["src_border_ub"] or lb != step["dst_border_lb"] or not (ub < lb):
+        raise EpistemicSecurityError(f"TENSOR_NON_DEGEN_BRIDGE failed: ub={ub}, lb={lb}")
+    return {"verified_rule": "TENSOR_NON_DEGEN_BRIDGE", "ub": ub, "lb": lb}
+
+
+# ---- Whole Knowledge-Base Independent Verifier ----
+
+@dataclasses.dataclass(frozen=True)
+class VerifiedKnowledgeBase:
+    """Immutable verified epistemic knowledge base."""
+
+    records: Mapping[str, KnowledgeRecord]
+    op_defs: Mapping[str, OperatorDef]
+    topo_order: Tuple[str, ...]
+    record_digests: Mapping[str, str]
+    kb_sha256: str
+    total_mdl_cost: int
+
+
+def _verify_record_conclusion_binding(
+    rec: KnowledgeRecord,
+    verified_step_summaries: Sequence[Tuple[str, Dict[str, Any], Dict[str, Any]]],
+    verified_ops: Mapping[str, OperatorDef],
+) -> None:
+    """Fail-closed check ensuring rec.statement is actually proved by rec.steps (prevents dummy-step forgery)."""
+    if rec.kind in ("AXIOM", "DEFINITION", "OBLIGATION"):
+        return
+    if rec.kind == "OPERATOR_DEF":
+        assert rec.operator_def is not None
+        if rec.statement.get("op_id") != rec.operator_def.op_id:
+            raise EpistemicSecurityError(f"OPERATOR_DEF {rec.record_id!r}: statement.op_id mismatch")
+        return
+
+    stmt = _deep_copy_json(rec.statement)
+
+    if rec.kind == "MEASUREMENT_DESIGN":
+        pid = stmt.get("proposed_id")
+        pcost = stmt.get("proposed_cost")
+        matched = False
+        for rule, raw_step, _ in verified_step_summaries:
+            if rule != "MEASUREMENT_OPTIMALITY_CERT":
+                continue
+            if raw_step.get("proposed_id") != pid or raw_step.get("proposed_cost") != pcost:
+                continue
+            if "distinguishing_pair_index" in stmt and raw_step.get("distinguishing_pair_index") != stmt["distinguishing_pair_index"]:
+                continue
+            if "distinguishing_prime" in stmt and raw_step.get("distinguishing_prime") != stmt["distinguishing_prime"]:
+                continue
+            matched = True
+        if not matched:
+            raise EpistemicSecurityError(f"MEASUREMENT_DESIGN {rec.record_id!r}: statement not established by step")
+        return
+
+    if rec.kind == "IMPOSSIBILITY":
+        matched = False
+        for rule, raw_step, info in verified_step_summaries:
+            if rule != "INEXPRESSIBILITY_CERT":
+                continue
+            if raw_step.get("mode") == "FINITE_STENCIL_INVARIANCE":
+                if stmt.get("stencil_size") == info.get("stencil_size") and stmt.get("inexpressible") is True:
+                    matched = True
+            elif raw_step.get("mode") == "KOSZUL_RANK_INVARIANCE":
+                if (
+                    stmt.get("tensor_a") == raw_step.get("tensor_a")
+                    and stmt.get("tensor_b") == raw_step.get("tensor_b")
+                    and stmt.get("koszul_lb") == info.get("koszul_lb")
+                    and stmt.get("ub_a") == info.get("ub_a")
+                    and stmt.get("extended_lb") == info.get("extended_lb")
+                ):
+                    matched = True
+        if not matched:
+            raise EpistemicSecurityError(f"IMPOSSIBILITY {rec.record_id!r}: statement not established by step")
+        return
+
+    # LEMMA / THEOREM / SOLUTION must bind one of the canonical proved statement schemas
+    if "lhs" in stmt and "rhs" in stmt:
+        stmt_lhs = eval_expr_exact(stmt["lhs"], verified_ops)
+        stmt_rhs = eval_expr_exact(stmt["rhs"], verified_ops)
+        matched = False
+        for rule, raw_step, _ in verified_step_summaries:
+            if rule in ("POLY_EQ", "LIMIT_EVAL"):
+                if (
+                    eval_expr_exact(raw_step["lhs"], verified_ops).equals(stmt_lhs)
+                    and eval_expr_exact(raw_step["rhs"], verified_ops).equals(stmt_rhs)
+                ):
+                    matched = True
+            elif rule == "APPLY_LEMMA":
+                if (
+                    eval_expr_exact(raw_step["derived_lhs"], verified_ops).equals(stmt_lhs)
+                    and eval_expr_exact(raw_step["derived_rhs"], verified_ops).equals(stmt_rhs)
+                ):
+                    matched = True
+        if not matched:
+            raise EpistemicSecurityError(f"{rec.kind} {rec.record_id!r}: lhs/rhs equality not established by steps")
+        return
+
+    if "unified_expr" in stmt and "rhs" in stmt:
+        u_rf = eval_expr_exact(stmt["unified_expr"], verified_ops)
+        r_rf = eval_expr_exact(stmt["rhs"], verified_ops)
+        matched = any(
+            rule in ("LIMIT_EVAL", "POLY_EQ")
+            and eval_expr_exact(raw_step["lhs"], verified_ops).equals(u_rf)
+            and eval_expr_exact(raw_step["rhs"], verified_ops).equals(r_rf)
+            for rule, raw_step, _ in verified_step_summaries
+        )
+        if not matched:
+            raise EpistemicSecurityError(f"{rec.kind} {rec.record_id!r}: unified_expr not established by steps")
+        return
+
+    if "op_id" in stmt and "law_kind" in stmt:
+        oid, lk = stmt["op_id"], stmt["law_kind"]
+        if lk == "pow":
+            if stmt.get("formula") != "n * A^(n-1) * op(A)":
+                raise EpistemicSecurityError(
+                    f"{rec.kind} {rec.record_id!r}: pow law must declare canonical formula 'n * A^(n-1) * op(A)'"
+                )
+            matched = any(
+                rule == "INDUCTION_POWER_PROOF" and raw_step.get("op_id") == oid
+                for rule, raw_step, _ in verified_step_summaries
+            )
+        else:
+            stmt_rhs_rf = eval_expr_exact(stmt["rhs"], verified_ops)
+            matched = any(
+                rule == "AFFINE_LAW_PROOF"
+                and raw_step.get("op_id") == oid
+                and raw_step.get("law_kind") == lk
+                and eval_expr_exact(raw_step["claimed_rhs"], verified_ops).equals(stmt_rhs_rf)
+                for rule, raw_step, _ in verified_step_summaries
+            )
+        if not matched:
+            raise EpistemicSecurityError(f"{rec.kind} {rec.record_id!r}: operator law not established by steps")
+        return
+
+    if "opt_kind" in stmt and "x_star" in stmt and "opt_value" in stmt:
+        stmt_obj_rf = eval_expr_exact(stmt["objective"], op_defs={}) if "objective" in stmt else None
+        matched = False
+        for rule, raw_step, _ in verified_step_summaries:
+            if rule not in ("LOCAL_EXTREMUM_CERT", "GLOBAL_SOS_CERT"):
+                continue
+            if raw_step.get("opt_kind") != stmt["opt_kind"]:
+                continue
+            if parse_exact_rational(raw_step["x_star"]) != parse_exact_rational(stmt["x_star"]):
+                continue
+            if parse_exact_rational(raw_step["opt_value"]) != parse_exact_rational(stmt["opt_value"]):
+                continue
+            if stmt_obj_rf is not None:
+                step_obj_rf = eval_expr_exact(raw_step["objective"], op_defs={})
+                if not step_obj_rf.equals(stmt_obj_rf):
+                    continue
+            if "domain_constraints" in stmt and raw_step.get("domain_constraints") != stmt["domain_constraints"]:
+                continue
+            matched = True
+        if not matched:
+            raise EpistemicSecurityError(f"{rec.kind} {rec.record_id!r}: extremum conclusion not established by steps")
+        return
+
+    if stmt.get("relation") == "NON_DEGENERATION":
+        matched = any(
+            rule == "TENSOR_NON_DEGEN_BRIDGE"
+            and raw_step.get("src_tensor") == stmt.get("src")
+            and raw_step.get("dst_tensor") == stmt.get("dst")
+            and raw_step.get("src_border_ub") == stmt.get("ub")
+            and raw_step.get("dst_border_lb") == stmt.get("lb")
+            for rule, raw_step, _ in verified_step_summaries
+        )
+        if not matched:
+            raise EpistemicSecurityError(f"{rec.kind} {rec.record_id!r}: non-degeneration not established by steps")
+        return
+
+    if "w1" in stmt and "w2" in stmt:
+        matched = False
+        for rule, raw_step, _ in verified_step_summaries:
+            if rule != "TWO_WORLDS_SPLIT":
+                continue
+            if raw_step.get("world_1") != stmt["w1"] or raw_step.get("world_2") != stmt["w2"]:
+                continue
+            if "expected_w1" in stmt and raw_step.get("expected_w1") != stmt["expected_w1"]:
+                continue
+            if "expected_w2" in stmt and raw_step.get("expected_w2") != stmt["expected_w2"]:
+                continue
+            matched = True
+        if not matched:
+            raise EpistemicSecurityError(f"{rec.kind} {rec.record_id!r}: two-worlds split not established by steps")
+        return
+
+    raise EpistemicSecurityError(
+        f"{rec.kind} {rec.record_id!r}: unrecognized/unbound statement schema {sorted(stmt.keys())}"
+    )
+
+
+def _collect_called_ops_in_obj(obj: Any) -> Set[str]:
+    out: Set[str] = set()
+    if _is_expr_dict(obj):
+        if obj["op"] == "call":
+            out.add(str(obj["name"]))
+            for a in obj["args"]:
+                out |= _collect_called_ops_in_obj(a)
+        elif obj["op"] in ("add", "sub", "mul", "div"):
+            out |= _collect_called_ops_in_obj(obj["args"][0]) | _collect_called_ops_in_obj(obj["args"][1])
+        elif obj["op"] == "pow":
+            out |= _collect_called_ops_in_obj(obj["base"])
+        elif obj["op"] == "subst":
+            out |= _collect_called_ops_in_obj(obj["body"]) | _collect_called_ops_in_obj(obj["repl"])
+        elif obj["op"] == "lim":
+            out |= _collect_called_ops_in_obj(obj["target"]) | _collect_called_ops_in_obj(obj["body"])
+        return out
+    if isinstance(obj, (dict, MappingProxyType)):
+        for v in obj.values():
+            out |= _collect_called_ops_in_obj(v)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            out |= _collect_called_ops_in_obj(v)
+    return out
+
+
+def verify_knowledge_base(raw_records: Sequence[Mapping[str, Any]]) -> VerifiedKnowledgeBase:
+    """Zero-trust independent verification of an entire sequence of KnowledgeRecords.
+
+    Verifies:
+      - No duplicate record_ids or duplicate op_ids,
+      - Strict topological DAG order on `uses` (no cycles, no forward/missing references),
+      - Every non-AXIOM record has at least one verified proof step (except pure MACRO_SCHEMA
+        OPERATOR_DEF or honest OBLIGATION),
+      - Every proof step passes independent zero-float, zero-solver verification.
+    """
+    if len(raw_records) > MAX_KB_OBJECTS:
+        raise EpistemicSecurityError(f"KB exceeds MAX_KB_OBJECTS ({MAX_KB_OBJECTS})")
+    parsed: List[KnowledgeRecord] = []
+    by_id: Dict[str, KnowledgeRecord] = {}
+    for item in raw_records:
+        rec = item if isinstance(item, KnowledgeRecord) else KnowledgeRecord.from_dict(item)
+        if rec.record_id in by_id:
+            raise EpistemicSecurityError(f"duplicate record_id: {rec.record_id!r}")
+        by_id[rec.record_id] = rec
+        parsed.append(rec)
+
+    # Topological sort (Kahn) to enforce strict acyclic DAG over `uses`
+    in_deg: Dict[str, int] = {r.record_id: 0 for r in parsed}
+    children: Dict[str, List[str]] = {r.record_id: [] for r in parsed}
+    for r in parsed:
+        for u in r.uses:
+            if u not in by_id:
+                raise EpistemicSecurityError(f"record {r.record_id!r} uses undeclared object {u!r}")
+            in_deg[r.record_id] += 1
+            children[u].append(r.record_id)
+
+    queue: List[str] = [r.record_id for r in parsed if in_deg[r.record_id] == 0]
+    topo: List[str] = []
+    while queue:
+        cur = queue.pop(0)
+        topo.append(cur)
+        for ch in children[cur]:
+            in_deg[ch] -= 1
+            if in_deg[ch] == 0:
+                queue.append(ch)
+    if len(topo) != len(parsed):
+        raise EpistemicSecurityError("cycle detected in KnowledgeRecord `uses` DAG")
+
+    verified_records: Dict[str, KnowledgeRecord] = {}
+    verified_ops: Dict[str, OperatorDef] = {}
+    op_owner_record: Dict[str, str] = {}
+    transitive_uses: Dict[str, Set[str]] = {}
+    digests: Dict[str, str] = {}
+    total_cost = 0
+
+    for rid in topo:
+        rec = by_id[rid]
+        uses_map = {u: verified_records[u] for u in rec.uses}
+        t_uses: Set[str] = set(rec.uses)
+        for u in rec.uses:
+            t_uses |= transitive_uses[u]
+        transitive_uses[rid] = t_uses
+
+        # Register operator definition if present (before checking soundness steps if ALGEBRA_EXTENSION)
+        if rec.kind == "OPERATOR_DEF":
+            if rec.operator_def is None:
+                raise EpistemicSecurityError(f"OPERATOR_DEF record {rid!r} missing operator_def")
+            oid = rec.operator_def.op_id
+            if oid in verified_ops:
+                raise EpistemicSecurityError(f"duplicate op_id {oid!r}")
+            verified_ops[oid] = rec.operator_def
+            op_owner_record[oid] = rid
+            if rec.operator_def.kind == "ALGEBRA_EXTENSION":
+                spec_kind = (rec.operator_def.extension_spec or {}).get("extension_kind")
+                if spec_kind == "DUAL_RING_Q_EPS2":
+                    if not any(
+                        s.get("rule") == "DUAL_EXTENSION_SOUNDNESS" and s.get("extension_op_id") == oid
+                        for s in rec.steps
+                    ):
+                        raise EpistemicSecurityError(
+                            f"ALGEBRA_EXTENSION {oid!r} requires a DUAL_EXTENSION_SOUNDNESS proof step for itself"
+                        )
+        elif rec.operator_def is not None:
+            raise EpistemicSecurityError(f"non-OPERATOR_DEF record {rid!r} must not carry operator_def")
+
+        # Enforce explicit provenance: any op: call OR string-key op reference must be in transitive `uses` (or self)!
+        referenced_ops = _collect_called_ops_in_obj(rec.statement) | _collect_called_ops_in_obj(rec.steps)
+        for st_ref in rec.steps:
+            for key in ("op_id", "extension_op_id", "reference_macro_op_id"):
+                val = st_ref.get(key)
+                if type(val) is str:
+                    referenced_ops.add(val)
+        if rec.operator_def is not None and rec.operator_def.body is not None:
+            referenced_ops |= _collect_called_ops_in_obj(rec.operator_def.body)
+        for rop in referenced_ops:
+            if rop not in op_owner_record:
+                raise EpistemicSecurityError(f"record {rid!r} references undeclared operator {rop!r}")
+            owner = op_owner_record[rop]
+            if owner != rid and owner not in t_uses:
+                raise EpistemicSecurityError(
+                    f"record {rid!r} invokes operator {rop!r} without declaring {owner!r} in `uses`"
+                )
+
+        # Require proof steps for provable kinds
+        if rec.kind in ("LEMMA", "THEOREM", "SOLUTION", "MEASUREMENT_DESIGN", "IMPOSSIBILITY"):
+            if not rec.steps:
+                raise EpistemicSecurityError(f"{rec.kind} record {rid!r} must contain at least one proof step")
+
+        verified_step_summaries: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = []
+        for raw_step in rec.steps:
+            step = _deep_copy_json(raw_step)
+            rule = step.get("rule")
+            if type(rule) is not str or rule not in ALLOWED_STEP_KINDS:
+                raise EpistemicSecurityError(f"record {rid!r}: unknown step rule {rule!r}")
+            if rule == "POLY_EQ":
+                info = _verify_poly_eq_step(step, verified_ops)
+            elif rule == "LIMIT_EVAL":
+                info = _verify_limit_eval_step(step, verified_ops)
+            elif rule == "AFFINE_LAW_PROOF":
+                info = _verify_affine_law_proof_step(step, verified_ops)
+            elif rule == "INDUCTION_POWER_PROOF":
+                info = _verify_induction_power_step(step, verified_ops, uses_map)
+            elif rule == "APPLY_LEMMA":
+                info = _verify_apply_lemma_step(step, verified_ops, uses_map)
+            elif rule == "LOCAL_EXTREMUM_CERT":
+                info = _verify_local_extremum_cert_step(step, verified_ops)
+            elif rule == "GLOBAL_SOS_CERT":
+                info = _verify_global_sos_cert_step(step)
+            elif rule == "TWO_WORLDS_SPLIT":
+                info = _verify_two_worlds_split_step(step, verified_ops)
+            elif rule == "MEASUREMENT_OPTIMALITY_CERT":
+                info = _verify_measurement_optimality_step(step)
+            elif rule == "INEXPRESSIBILITY_CERT":
+                info = _verify_inexpressibility_step(step)
+            elif rule == "DUAL_EXTENSION_SOUNDNESS":
+                info = _verify_dual_extension_soundness_step(step, verified_ops)
+            elif rule == "TENSOR_NON_DEGEN_BRIDGE":
+                info = _verify_tensor_non_degen_bridge_step(step)
+            else:
+                raise EpistemicSecurityError(f"unhandled rule {rule!r}")
+            verified_step_summaries.append((rule, step, info))
+
+        _verify_record_conclusion_binding(rec, verified_step_summaries, verified_ops)
+
+        verified_records[rid] = rec
+        digests[rid] = rec.record_sha256()
+        total_cost += rec.mdl_cost()
+
+    kb_hash = sha256_canonical([verified_records[rid].to_dict() for rid in topo])
+    return VerifiedKnowledgeBase(
+        records=MappingProxyType(verified_records),
+        op_defs=MappingProxyType(verified_ops),
+        topo_order=tuple(topo),
+        record_digests=MappingProxyType(digests),
+        kb_sha256=kb_hash,
+        total_mdl_cost=total_cost,
+    )
+
+
+def poly_to_expr(poly: Poly) -> Expr:
+    """Convert an exact Poly canonically into an Expr AST."""
+    if poly.is_zero():
+        return e_const(0)
+    ordered = sorted(poly.terms.items(), key=lambda kv: (-sum(e for _, e in kv[0]), kv[0]))
+    acc: Optional[Expr] = None
+    for mon, coeff in ordered:
+        factors: List[Expr] = []
+        if coeff != 1 or not mon:
+            factors.append(e_const(coeff))
+        for v, e in mon:
+            factors.append(e_var(v) if e == 1 else e_pow(e_var(v), e))
+        term = factors[0]
+        for f in factors[1:]:
+            term = e_mul(term, f)
+        acc = term if acc is None else e_add(acc, term)
+    assert acc is not None
+    return acc
+
+
+def ratfunc_to_expr(rf: RatFunc) -> Expr:
+    """Convert an exact RatFunc canonically into an Expr AST."""
+    n_e = poly_to_expr(rf.num)
+    if rf.den.is_const():
+        if rf.den.const_value() == 1:
+            return n_e
+        return e_div(n_e, e_const(rf.den.const_value()))
+    return e_div(n_e, poly_to_expr(rf.den))
+

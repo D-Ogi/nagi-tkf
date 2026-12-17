@@ -1,0 +1,241 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath,amssymb,amsthm}
+
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{definition}[theorem]{Definition}
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{remark}[theorem]{Remark}
+
+\title{NAGI-TKF Certified Tensor Geometry and Epistemic Discovery Compendium (Theorems A--X)}
+\author{NAGI-TKF Project}
+\date{2026-12-17}
+
+\begin{document}
+\maketitle
+
+\section{Architecture and Verification Discipline}
+\label{sec:architecture}
+
+\begin{definition}[Binary Knowledge Container vs Universal Metric Tensors]
+\label{def:format-boundary}
+The NAGI-TKF v1-rc1 binary wire format (\texttt{SEMANTIC\_TENSOR}, zero-copy \texttt{MmapTKF}, 19 Merkle-verified 64-byte aligned sections \texttt{ARTS}--\texttt{CERT}) is the unified container for storing, verifying, and querying structured mathematical knowledge graphs, declarative operators (\texttt{OPDF}), and proof certificates (\texttt{CERT}). The universal metric tensors $U_n$ and $V_n$ introduced in Section~\ref{sec:universal-metric} encode and decode $n$-point Euclidean metric configurations via $p$-adic and adelic loss profiles; they are a multilinear metric-geometry construction rather than a binary serializer for arbitrary knowledge graphs.
+\end{definition}
+
+\begin{definition}[Zero-Trust Exact Rational Certificate Discipline]
+\label{def:zero-trust}
+Every algebraic lower bound, upper bound, restriction, degeneration, non-degeneration, and epistemic proof claim across Theorems A--X is backed by an exact rational or integer certificate verified from scratch without floating-point arithmetic or external solvers. Modular reductions over $\mathbb{F}_p$ require $p$-integrality of every factor entry prior to contraction.
+\end{definition}
+
+\section{Sparse Binary Thresholds and Characteristic Jumps (Theorems A--E)}
+\label{sec:sparse-binary}
+
+\begin{theorem}[Theorem A: $3 \times 3 \times 3$ Rank-1 Slice Obstruction]
+\label{thm:A}
+If any mode-0 slice $B_a$ of a tensor $T \in \mathbb{K}^3 \otimes \mathbb{K}^3 \otimes \mathbb{K}^3$ has matrix rank at most $1$, then $\dim \ker K_1(T) \ge 1$ and $\det(K_1(T)) = 0$ (so $\operatorname{rank}(K_1(T)) \le 8$), obstructing the Koszul border-rank lower bound $5$.
+\end{theorem}
+\begin{proof}\label{prf:A}
+Follows from the block-antisymmetric structure of the $9 \times 9$ Koszul map $K_1(T): \Lambda^1 A \otimes B^* \to \Lambda^2 A \otimes C$, where a rank-$\le 1$ slice forces a non-trivial kernel vector across the complementary $3 \times 3$ blocks, verified in \texttt{tensor\_geometry.py}.
+\end{proof}
+
+\begin{theorem}[Theorem B: Unique 6-Sparse $S_3^3$ Orbit and Unsigned Binary Collapse]
+\label{thm:B}
+Across all $324$ canonical $6$-sparse supports in $\{0,1\}^{3 \times 3 \times 3}$, no unsigned binary tensor achieves border rank $5$; all $6$-sparse full-support orbits collapse under $S_3^3$ to the permanent-type support $T_6^+$ of exact rank $4$ over $\mathbb{Q}$.
+\end{theorem}
+\begin{proof}\label{prf:B}
+Exhaustive orbit classification and exact Koszul $K_1$ rank evaluation over all $324$ canonical supports in \texttt{tensor\_geometry.py} confirms $0/324$ achieve Koszul lower bound $5$.
+\end{proof}
+
+\begin{theorem}[Theorem C: Opposite Characteristic-2 Jumps on $T_6^+$ vs $T_6^\pm$]
+\label{thm:C}
+The signed permanent-support tensor $T_6^\pm$ satisfies $\det(K_1) = +2$ with bad-reduction locus $\mathcal{B} = \{2\}$, yielding $R_{\mathbb{Q}}(T_6^\pm) = \underline{R}_{\mathbb{Q}}(T_6^\pm) = 5$ while $R_{\mathbb{Q}}(T_6^+) = 4$. Over $\mathbb{F}_2$, the two coincide and jump oppositely to $R_{\mathbb{F}_2}(T_6^+) = 5 > 4 = \underline{R}_{\mathbb{F}_2}(T_6^+)$, certified against Theorem~\ref{thm:B}.
+\end{theorem}
+\begin{proof}\label{prf:C}
+Certified by the exact 4-term Hadamard CP decomposition of $T_6^+$ over $\mathbb{Z}[1/2]$, the exact $9 \times 9$ Koszul minor $\det(K_1(T_6^\pm)) = +2$, and exhaustive $\mathbb{F}_2$ non-existence of 4-term CP decompositions.
+\end{proof}
+
+\begin{theorem}[Theorem D: Sharp Unimodular Binary Threshold $T_7^*$]
+\label{thm:D}
+The sharp sparsity threshold for an unsigned binary $3 \times 3 \times 3$ tensor to attain unimodular Koszul border-rank lower bound $5$ over every field is $\operatorname{nnz} = 7$, realized by $T_7^*$ with exact $9 \times 9$ minor $\det(K_1) = -1$.
+\end{theorem}
+\begin{proof}\label{prf:D}
+By Theorem~\ref{thm:B}, $\operatorname{nnz} = 6$ fails for all $324$ supports, while $T_7^*$ exhibits an explicit $9 \times 9$ pivot minor of determinant $-1$ over $\mathbb{Z}$.
+\end{proof}
+
+\begin{theorem}[Theorem E: Unimodular $\langle 2,2,2\rangle$ Koszul $16 \times 16$ and Quantization Secant Escape]
+\label{thm:E}
+The $2 \times 2$ matrix multiplication tensor $\langle 2,2,2\rangle$ admits a unimodular $16 \times 16$ Koszul $K_1$ minor ($\det = \pm 1$), certifying $\underline{R}_{\mathbb{K}}(\langle 2,2,2\rangle) \ge 6$ across all fields and quantifying secant escape under low-bit integer quantization.
+\end{theorem}
+\begin{proof}\label{prf:E}
+Verified by exact rational pivot-minor inversion on the $24 \times 16$ Koszul flattening of $\langle 2,2,2\rangle$ in \texttt{tensor\_geometry.py}.
+\end{proof}
+
+\section{Border Deformations, Sparsity Floors, and Collinear Blowup (Theorems F--J)}
+\label{sec:deformations}
+
+\begin{theorem}[Theorem F: Characteristic-2 Phase Transition of $\operatorname{per}_3$ vs $\det_3$]
+\label{thm:F}
+Under $GL_3(\mathbb{Z})^3$, $T_6^+ \cong \operatorname{per}_3$ and $T_6^\pm \cong \det_3$ ($\mathfrak{so}(3)$). The tensor $\operatorname{per}_3$ admits a universal $\mathbb{Z}[\varepsilon]$ border-rank-$4$ certificate ($e=3$) valid in all characteristics, while the Fiber-Cardinality-$\le 2$ obstruction proves $R_{\overline{\mathbb{F}}_2}(\operatorname{per}_3) = 5 > 4 = \underline{R}_{\overline{\mathbb{F}}_2}(\operatorname{per}_3)$, cross-checked over all $1{,}365$ four-spaces in $\mathbb{P}^5(\mathbb{F}_4)$, refining Theorem~\ref{thm:C}.
+\end{theorem}
+\begin{proof}\label{prf:F}
+Verified via exact $\mathbb{Z}[\varepsilon]$ border CP contraction and projective fiber counting over $\mathbb{F}_4$ in \texttt{tensor\_deformations.py}.
+\end{proof}
+
+\begin{theorem}[Theorem G: Universal Koszul Sparsity Floor for Full Column/Row Rank]
+\label{thm:G}
+For a tensor $T \in \mathbb{K}^{n_a} \otimes \mathbb{K}^{n_b} \otimes \mathbb{K}^{n_c}$, achieving full column rank of the Koszul flattening $K_p(T)$ obeys the universal sparsity floor $\operatorname{nnz}(T) \ge (p+1) n_b$ (and $\operatorname{nnz}(T) \ge (n_a - p) n_c$ for full row rank), together with exact zero-column and zero-row counts determined by per-fiber support sizes.
+\end{theorem}
+\begin{proof}\label{prf:G}
+Follows from exterior-degree incidence counting on $K_p(T)$ columns and rows, verified across $400$ randomized sparse support instances in \texttt{tensor\_deformations.py}.
+\end{proof}
+
+\begin{theorem}[Theorem H: $5 \times 5 \times 5$ Saturation $T_{15}^*$]
+\label{thm:H}
+The sparse $5 \times 5 \times 5$ tensor $T_{15}^*$ saturates the Theorem~\ref{thm:G} floor at $\operatorname{nnz} = 15$ with a deterministic $50 \times 50$ peeling-monomial Koszul $K_2$ minor of $\det(K_2) = +1$, certifying $\underline{R}_{\mathbb{K}}(T_{15}^*) \ge 9$ over every field and every toric rescaling.
+\end{theorem}
+\begin{proof}\label{prf:H}
+Verified by exact $50 \times 50$ peeling-monomial minor determinant $+1$ over $\mathbb{Z}$ in \texttt{tensor\_deformations.py}.
+\end{proof}
+
+\begin{theorem}[Theorem I: Characteristic-Free $CW_q$ Border Rank and Transitive Restrictions]
+\label{thm:I}
+The Coppersmith--Winograd tensor $CW_q$ admits a characteristic-free $\mathbb{Z}[\varepsilon]$ ($e=5$) border-rank-$(q+2)$ certificate for every $q \ge 1$, supporting exact transitive restriction composition and non-degeneration chains.
+\end{theorem}
+\begin{proof}\label{prf:I}
+Verified by exact polynomial contraction in $\mathbb{Z}[\varepsilon]$ and non-degeneration deduction against Theorem~\ref{thm:F} and Theorem~\ref{thm:H}.
+\end{proof}
+
+\begin{theorem}[Theorem J: Zero-Solver Collinear HN/IQS $p$-Adic Loss Verifier]
+\label{thm:J}
+Enforcing $p$-primitivity ($\min v_p = 0$), the collinear Harder--Narasimhan / IQS blowup verifier certifies $d_p(T_C(q,t)) = \frac{q-2}{q}\operatorname{ord}_p(t)$ on the middle mode $C$ and $0$ on outer modes $A, B$ without solvers.
+\end{theorem}
+\begin{proof}\label{prf:J}
+Verified by exact $p$-adic valuation accounting on $p$-primitive integer block certificates in \texttt{tensor\_deformations.py}.
+\end{proof}
+
+\section{Koszul Axis Detection and Non-Collinear Triangle Rigidity (Theorems K--L)}
+\label{sec:triangle}
+
+\begin{theorem}[Theorem K: Closed-Form Koszul $K_1$ Axis Detection and Rank Gap on $T_C(q,t)$]
+\label{thm:K}
+On $T_C(q,t)$, Koszul $K_1$ ranks obey closed forms $q^2 - q + 1$ (mode A), $q^2 - 2$ unimodular (mode B, $\underline{R} \ge q+1$), and $q(q+1)/2$ at $p \mid t$ jumping by $+\binom{q-1}{2}$ at $p \nmid t$ (mode C). Together with $(2q-2)$-term $\mathbb{Z}[\varepsilon]$ border certificates and Kronecker Jordan-block substitution, this proves $R_{\mathbb{K}}(T_C(3,t)) = 5 > 4 = \underline{R}_{\mathbb{K}}(T_C(3,t))$ whenever $t \ne 0$, collapsing to $4$ at $p \mid t$, extending Theorem~\ref{thm:J}.
+\end{theorem}
+\begin{proof}\label{prf:K}
+Verified via exact Koszul minors, $\mathbb{Z}[\varepsilon]$ border contractions, and Kronecker pencil normal form in \texttt{tensor\_triangle.py}.
+\end{proof}
+
+\begin{theorem}[Theorem L: Collinear $d=2$ IQS Blindness and Non-Collinear Triangle Rigidity]
+\label{thm:L}
+Collinear $d=2$ ($6 \times 6$) IQS invariants are unimodularly blind across all three axes on $\operatorname{per}_3$, $\det_3$, and $\operatorname{per}_3(2)$ despite strict three-way Koszul separation at $p=2$. Conversely, non-collinear three-point triangle geometry is certified by a zero-solver edge-matmul rigidity verifier enforcing strict triangle inequality and $p$-primitivity, whose unforgeability follows from de Groote's $\operatorname{Aut}(\langle u,v,w\rangle)$.
+\end{theorem}
+\begin{proof}\label{prf:L}
+Verified by exact $6 \times 6$ unimodular minors and strict triangle-inequality checks in \texttt{tensor\_triangle.py}.
+\end{proof}
+
+\section{Higher-Order Geometry, Reshaped Koszul, and Certified Store (Theorems M--P)}
+\label{sec:higher-order}
+
+\begin{theorem}[Theorem M: $W_3^{\otimes 2}$ Universal Lower Bound and Characteristic-2 Rank Jump $7 \to 8$]
+\label{thm:M}
+Under the exact decomposition $W_3^{\otimes 2} = e_{300}+e_{030}+e_{003}+\operatorname{per}_3(e_0,e_1,e_2)$, three-step substitution yields a strictly block-lower-triangular $8 \times 8$ symbolic Koszul minor of constant determinant $\equiv -1$ in $\mathbb{Z}[\alpha_0,\dots,\gamma_2]$, proving $R_{\mathbb{K}}(W_3^{\otimes 2}) \ge 7$ over every field $\mathbb{K}$. Over $\mathbb{Q}$, $R_{\mathbb{Q}}(W_3^{\otimes 2}) = 7$, while exhaustive search across all $128$ $\mathbb{F}_2^7$ reductions ($8{,}064$ four-spaces) certifies $R_{\mathbb{F}_2}(W_3^{\otimes 2}) = 8 > 7$ alongside universal border rank $4$.
+\end{theorem}
+\begin{proof}\label{prf:M}
+Verified symbolically across all $64$ entries of the $8 \times 8$ triangular block minor and exhaustively over $\mathbb{F}_2^7$ in \texttt{tensor\_higher.py}, building on Theorem~\ref{thm:F}.
+\end{proof}
+
+\begin{theorem}[Theorem N: Order-4 Bipartite Flattening Rigidity on $C_4(2)$, $\operatorname{per}_4$, $\det_4$, $W_4$]
+\label{thm:N}
+The zero-solver order-4 bipartite flattening minor-inverse verifier certifies crossing-cut unimodular $16 \times 16$ rigidity $R = \underline{R} = 16$ vs adjacent-cut rank $4$ on the 4-cycle $C_4(2)$, unimodular \texttt{cor:C6} contractions ($\det = -1,+1,-1$), unimodular $6 \times 6$ bipartite minors on $\operatorname{per}_4$ and $\det_4$, and exact border rank $2$ on $W_4$.
+\end{theorem}
+\begin{proof}\label{prf:N}
+Verified by exact integer bipartite flattening minor inverses in \texttt{tensor\_higher.py}.
+\end{proof}
+
+\begin{theorem}[Theorem O: Order-4 Mode-Merged Koszul $K_1$ on $\operatorname{per}_4$ vs $\det_4$]
+\label{thm:O}
+Reshaping $(4,4,4,4) \to (4,16,4)$ produces a $24 \times 64$ Koszul $K_1$ flattening (divisor $3$) strictly beating the Theorem~\ref{thm:N} bipartite bound $6$: $\operatorname{per}_4$ attains a unimodular $20 \times 20$ minor ($\underline{R}_{\mathbb{K}} \ge 7$ in all characteristics) with an 8-term $\mathbb{Z}[1/8]$ Glynn CP certificate and universal 8-term $\mathbb{Z}[\varepsilon]$ ($e=7$) border CP certificate; $\det_4$ attains full row rank $24/24$ with $\det = +16 = 2^4$ ($\underline{R}_{\mathbb{K}} \ge 8$ for $\operatorname{char} \ne 2$, bad-reduction locus $\mathcal{B} = \{2\}$), dropping $4$ ranks $24 \to 20$ at $p=2$.
+\end{theorem}
+\begin{proof}\label{prf:O}
+Verified by exact rational minor inversion and $\mathbb{Z}[\varepsilon]$ contraction in \texttt{tensor\_knowledge\_bridge.py}.
+\end{proof}
+
+\begin{theorem}[Theorem P: Zero-Trust L2/L3 Tensor Knowledge Store and L4 Discovery]
+\label{thm:P}
+The \texttt{TensorKnowledgeStore} enforces Definition~\ref{def:zero-trust} by admitting facts only after scratch re-verification, recursively freezing stored summaries into immutable \texttt{MappingProxyType}/\texttt{tuple} structures, rejecting all floats and non-string JSON keys, and exposing constructive certificate-producing inference operators (\texttt{compose\_restrictions}, \texttt{transfer\_cp\_upper\_bound}, \texttt{transfer\_border\_cp\_upper\_bound}, \texttt{deduce\_non\_degeneration}) driven by \texttt{run\_l4\_discovery\_loop}.
+\end{theorem}
+\begin{proof}\label{prf:P}
+Verified end-to-end against real \texttt{MmapTKF} anchors and hostile JSON/mutation attacks in \texttt{tensor\_knowledge\_bridge.py}.
+\end{proof}
+
+\section{Universal Metric Tensors $U_n$, $V_n$, Border Apolarity, and Complexity Frontier (Theorems Q--T)}
+\label{sec:universal-metric}
+
+\begin{theorem}[Theorem Q: Order-$n$ $(1,\dots,1)$-Border Apolarity and Prime-Selective Edge Deletion on $V_n$, $U_n$]
+\label{thm:Q}
+Let $n \ge 3$ and $m = \binom{n}{2}$. For any concise order-$n$ tensor $T \in (\mathbb{K}^D)^{\otimes n}$, minimal border rank $\underline{R}_{\overline{\mathbb{K}}}(T) = D$ over any algebraically closed field $\overline{\mathbb{K}}$ forces $\dim W_{1\dots 1}(T) \ge D$, where $W_{1\dots 1}(T) = \bigcap_{r=0}^{n-1} (V_r \otimes T(V_r^*))$. For $V_n$ ($D = m+n$, $\operatorname{nnz} = 2m+1$) and $U_n$ ($D = 9+2m+2(n-1)$, $\operatorname{nnz} = 4m+9$) in characteristic outside $\mathcal{B} = \{2, q_0, \dots, q_m\}$, third-mode edge coupling forces $\dim W_{1\dots 1}(V_n) = 1 + m < m + n$ and $\dim W_{1\dots 1}(U_n) = 9 + 2m < D$, certifying $\underline{R}_{\overline{\mathbb{K}}}(V_n) \ge m + n + 1$ and $\underline{R}_{\overline{\mathbb{K}}}(U_n) \ge D + 1$. At $n = 3$, both Koszul flattenings $K_1$ and $K_2$ of $V_3$ give only lower bound $6$, whereas $\dim W_{111}(V_3) = 4 < 6$ certifies exact equality $\underline{R}_{\overline{\mathbb{K}}}(V_3) = R_{\mathbb{K}}(V_3) = 7$ (and $\underline{R} = R = 6$ for $E_3 = V_3 \bmod 3$ over every field). Modulo each odd prime $q_k$ ($1 \le k \le m$), reduction selectively deletes only edge $k = (i,j)$ (mode drops $-2$/$-1$ on $V_n$ and $-4$/$-2$ on $U_n$).
+\end{theorem}
+\begin{proof}\label{prf:Q}
+Verified without dense $D^n$ allocation by exact sparse $(1,\dots,1)$-apolarity constraints and modular flattening ranks in \texttt{tensor\_universal.py}, grounded in Definition~\ref{def:format-boundary}.
+\end{proof}
+
+\begin{theorem}[Theorem R: Zero-Float Cumulant Cancellation, Chebyshev/Vandermonde Exactness, and Bloom Twins]
+\label{thm:R}
+On $U_n$, the scalar block $(8 \text{ at } +1,\; 1 \text{ at } -2)$ cancels the third raw moment ($8(1)^3 + 1(-2)^3 = 0$), forcing the exact rational scale identities $Z = 6/u$ and $B W^2 - 3 u A W - u^3 = 0$ for all positive rational edge weights. Both the squared-node Vandermonde matrix $(k^{2j})$ and the Chebyshev $p=2$ sample basis $T_k(x)$ have exact non-vanishing integer determinants, while Bloom's homometric 6-point twins $A = \{0,1,4,10,12,17\}$ and $B = \{0,1,8,11,13,17\}$ share identical 15-element distance multisets yet separate at pair $k=2 = (0,2)$ tagged by prime $q_2 = 7$, matching the selective mod-$7$ deletion of Theorem~\ref{thm:Q} on $V_6$ and $U_6$.
+\end{theorem}
+\begin{proof}\label{prf:R}
+Verified in exact rational and Bareiss integer arithmetic (zero floats) via \texttt{verify\_un\_cumulant\_cancellation\_cert}, \texttt{verify\_squared\_vandermonde\_and\_chebyshev\_cert}, \texttt{verify\_exact\_gram\_distance\_cert}, and \texttt{verify\_bloom\_homometric\_disambiguation\_cert} in \texttt{tensor\_universal.py}.
+\end{proof}
+
+\begin{theorem}[Theorem S: Universal Smith--Partition Complexity Frontier and $(n+1)$-Entry Sharpness]
+\label{thm:S}
+Let $T$ be any fixed nonzero order-$n$ integer tensor with $s = \operatorname{nnz}(T)$ nonzero entries of maximum magnitude $C$ reconstructing labeled planar placements (coincident positions permitted). On the $2^{n-1}-1$ non-empty two-site placements, grouping axes produces an integer matrix $A$ whose Smith Normal Form $\operatorname{diag}(d_1,\dots,d_r)$ satisfies the exact multiplicative Hadamard--Smith budget $2^r \prod_{j=1}^r d_j \le \prod_{x \ne 0} (2|x|)$ (hence $r + \sum_{j=1}^r v_2(d_j) \le B := \sum_{x \ne 0} \log_2(2|x|) \le s \log_2(2C)$). By the exact Euler partition bound $N(B) \le \exp(\pi\sqrt{2B/3})$, single-prime ($p=2$) reconstruction forces $B \ge \frac{3}{2\pi^2}[\ln(2^{n-1}-1)]^2 \sim 0.07302\,n^2$ (certifying $N(1024) = 1{,}593{,}246{,}994{,}423{,}919{,}853{,}229{,}575{,}685{,}224{,}004$ and at least $106{,}789$ colliding distance matrices at $n=s=C=128$). For any adaptive decoder querying at most $q \ge 1$ distinct primes, $B = \Omega(n^2 \ln(q+1)/q)$ (forcing $q = \Omega(n)$ when $B = O(n\ln n)$). Conversely, for every $1 \le q \le n-1$, an explicit $(n+1)$-entry tensor with weights $1, 2, 4 p_g^h$ achieves $B = O(n^2 \ln(q+1)/q)$ and separates all $2^{n-1}-1$ two-site placements via Smith valuations across the first $q$ primes, complementing Theorem~\ref{thm:Q} and Theorem~\ref{thm:R}.
+\end{theorem}
+\begin{proof}\label{prf:S}
+Verified in zero-float integer arithmetic via exact partition DP, self-certifying pure-stdlib integer Smith Normal Form ($U A V = D$, $|\det U| = |\det V| = 1$, $d_i \mid d_{i+1}$), exact multiplicative Hadamard--Smith checks, and exhaustive subset decoding across $(n, q) \in \{(6,1),(6,2),(6,5)\}$ in \texttt{tensor\_tradeoffs.py}.
+\end{proof}
+
+\begin{theorem}[Theorem T: Sharp Pairwise-Edge Dichotomy (Generic $3n-6$ Trilateration vs Pairwise Reflection Obstruction)]
+\label{thm:T}
+For pairwise-edge direct-sum tensors $V_G$ or $U_G$ over a fixed simple graph $G = ([n], E)$:
+(1) In general position (three non-collinear anchor points), the $3$-anchor trilateration graph $G_n = K_3 \cup K_{3,n-3}$ has $3n - 6$ edges ($\operatorname{nnz}(V_{G_n}) = 6n - 11 = O(n)$) and uniquely recovers all $\binom{n}{2}$ pairwise squared distances in exact rational arithmetic.
+(2) On arbitrary planar placements, whenever $\delta(G) \le n - 3$ (true for every graph with $|E| < n(n-2)/2$, including every $3n-6$ graph for $n \ge 7$ and every $O(n)$-edge graph for large $n$), reflecting a minimum-degree vertex $u$ across the $x$-axis between asymmetric non-neighbors $v=(0,+3)$ and $w=(0,-2)$ with remaining vertices at $(2t,0)$ produces two strictly pairwise-distinct configurations $P_1, P_2$ ($\min d^2(P_1) \ge 4$, $\min d^2(P_2) = 1$) having identical convex hull $\operatorname{conv}(P_1) = \operatorname{conv}(P_2)$ (hence identical $W$) and identical squared length on every edge $e \in E(G)$, yet distinct unlabeled distance multisets. Thus pairwise-edge reconstruction of all planar configurations requires $\delta(G) \ge n - 2$ (hence $|E| = \Omega(n^2)$) even with unbounded weights $C$ and all primes $q = \infty$, strengthening Theorem~\ref{thm:S} for the pairwise class.
+\end{theorem}
+\begin{proof}\label{prf:T}
+Verified in exact rational and integer arithmetic via \texttt{verify\_generic\_trilateration\_cert} and \texttt{verify\_pairwise\_reflection\_obstruction} (exact Andrew convex hull, exact edge-length equality, and minimum squared-distance separation) in \texttt{tensor\_tradeoffs.py}.
+\end{proof}
+
+\section{Epistemic Proof Kernel, Declarative Operators, and the Crucial Derivative Experiment (Theorems U--X)}
+\label{sec:epistemic}
+
+\begin{theorem}[Theorem U: Missing-Theorem Synthesis and Independent Conclusion-Bound Proof Verification]
+\label{thm:U}
+The domain-agnostic epistemic kernel (\texttt{epistemic\_kernel.py}) verifies exact multivariate rational algebra $\mathbb{Q}(\mathbf{x})$, exact shifted-valuation limits $\lim_{v \to t} N/D$, hygienic bounded-fuel declarative operator definitions (\texttt{OPDF}), acyclic \texttt{uses} provenance, and fail-closed conclusion binding without floats or embedded solvers. Combining base axioms over open proof obligations via gap anti-unification synthesizes and proves \texttt{lem:m1\_bilinear\_shift\_quotient} and the tensor bridge \texttt{lem:m1\_tensor\_rank\_gap\_bridge} ($CW_4 \not\trianglerighteq V_3$), resolving downstream targets solely through \texttt{APPLY\_LEMMA} and \texttt{TENSOR\_NON\_DEGEN\_BRIDGE}.
+\end{theorem}
+\begin{proof}\label{prf:U}
+Verified by \texttt{run\_milestone1\_missing\_theorem} in \texttt{discovery\_engine.py} and independently replayed through \texttt{verify\_knowledge\_base} and the binary container \texttt{core.py}.
+\end{proof}
+
+\begin{theorem}[Theorem V: Out-of-Catalog Measurement Design and Symbolic Adversary Cost Optimality]
+\label{thm:V}
+On quadratic local models $f(x) = a_0 + a_1 x + a_2 x^2$ given catalog probe $f(0) = a_0$, the worlds $W_1 = (0,0,1)$ and $W_2 = (0,1,1)$ agree on all catalog data while disagreeing on strict local minimality ($a_1 = 0 \land a_2 > 0$). An exhaustive three-branch symbolic adversary over every linear functional $\mu(a_1,a_2) = \alpha a_1 + \beta a_2$ on $\mathbb{Q}^2 \setminus \{0\}$ proves that no cost-$1$ linear probe resolves all cases, whereas the out-of-catalog cost-$2$ bilateral difference pair attains exact invertibility (inverse $\frac{1}{2}\bigl[\begin{smallmatrix}1&-1\\1&1\end{smallmatrix}\bigr]$). Complementarily, on Bloom's homometric twins $A, B$ (Theorem~\ref{thm:R}), every $S_m$-invariant distance probe fails while the minimal cost-$1$ asymmetric prime probe $q_2 = 7$ separates $(0,2)$ ($4$ vs $8$).
+\end{theorem}
+\begin{proof}\label{prf:V}
+Verified by \texttt{TWO\_WORLDS\_SPLIT} and \texttt{MEASUREMENT\_OPTIMALITY\_CERT} (\texttt{LINEAR\_ADVERSARY\_LB} and \texttt{SYMMETRIC\_MULTISET\_BLOOM\_LB}) in \texttt{epistemic\_kernel.py}.
+\end{proof}
+
+\begin{theorem}[Theorem W: Higher-Order Concept Invention, Net MDL Proof Compression, and Blind Optimization Transfer]
+\label{thm:W}
+Given strictly visible planar secant-slope geometry tasks (variables $u_0, \delta$) and average-speed kinematics tasks (disjoint variables $t_0, \tau$) with no derivative definitions, differentiation rules, or optimization tasks present, de Bruijn within- and cross-example anti-unification synthesizes the declarative macro operator $\texttt{op:c\_e401448e}(F, v) := \lim_{\eta \to 0} \frac{F(v+\eta)-F(v)}{\eta}$ and autonomously discovers and symbolically proves $10$ algebraic closure laws (\texttt{const}, \texttt{id}, \texttt{local\_linear\_approx}, \texttt{add}, \texttt{sub}, \texttt{scale}, \texttt{mul}, \texttt{div}, \texttt{chain}, \texttt{pow}). Freezing the concept into a SHA-256-sealed binary \texttt{NAGI-TKF v1-rc1} container before revealing unseen suites yields: (1) strict net MDL proof compression on $12$ unseen functions after charging $100\%$ of the definition and all $10$ lemma costs ($766 + 173 = 939 < 1{,}176$, net savings $237 = 20.15\%$); and (2) across $16$ unseen optimization tasks under identical fully metered deterministic primitive-operation budgets $B$ executing strictly the proven law RHS ASTs, independently verified solves (checked by zero-calculus \texttt{LOCAL\_EXTREMUM\_CERT}) tie on trivial tasks at $B=150$ ($3/16$ vs $3/16$) and strictly dominate as composite degree grows: $8/16 \to 14/16$ ($B=400$), $11/16 \to 16/16$ ($B=1000$), and $13/16 \to 16/16$ ($B=2500$), while the uncrippled baseline reaches $16/16$ at $B=6000$ at $4.02\times$ higher total operation cost ($17{,}584$ vs $4{,}378$).
+\end{theorem}
+\begin{proof}\label{prf:W}
+Verified end-to-end with static AST anti-cheat isolation tests and binary pre-reveal sealing in \texttt{discovery\_engine.py}, \texttt{hidden\_eval\_suite.py}, and \texttt{crucial\_experiment.py}.
+\end{proof}
+
+\begin{theorem}[Theorem X: Formal Algebra Inexpressibility and Sound Self-Extension]
+\label{thm:X}
+For any finite fixed-step stencil $S = \{x_0, x_0+h_1, \dots, x_0+h_r\}$, the Lagrange-vanishing witness $f_2(x) = (x - x_0)\prod_{j=1}^r (x - (x_0 + h_j))$ agrees identically with $f_1(x) = 0$ on $S$ while having nonzero infinitesimal slope $\prod_{j=1}^r (-h_j) \ne 0$, proving that neither pointwise rational algebra $\mathcal{A}_0$ nor finite-stencil algebra $\mathcal{A}_1$ can express exact local rate. Extending the algebra with the dual-number ring homomorphism $\mathbb{Q}(\text{vars})[\varepsilon]/(\varepsilon^2)$ (\texttt{op:dual\_ring\_ext}) passes inductive soundness verification over all $7$ ring generators against $\texttt{op:c\_e401448e}$ and unlocks exact solutions on high-degree rational composites. In multilinear tensor algebra, exhaustive Koszul $K_1$/$K_2$ evaluation across all $6$ mode pairs of $V_3$ proves rank blindness at $6 \le \underline{R}(CW_4)$, whereas extending with \texttt{op:border\_apolarity\_111} certifies $7 > 6$ and resolves $CW_4 \not\trianglerighteq V_3$.
+\end{theorem}
+\begin{proof}\label{prf:X}
+Verified by \texttt{INEXPRESSIBILITY\_CERT} (\texttt{FINITE\_STENCIL\_INVARIANCE} and \texttt{KOSZUL\_RANK\_INVARIANCE}), \texttt{DUAL\_EXTENSION\_SOUNDNESS}, and \texttt{MmapTKF} round-trip verification in \texttt{core.py} and \texttt{mmap\_engine.py}.
+\end{proof}
+
+\end{document}
