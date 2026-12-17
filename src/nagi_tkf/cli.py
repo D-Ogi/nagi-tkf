@@ -863,8 +863,16 @@ def main(argv: Optional[List[str]] = None) -> None:
     p.add_argument("--out", default=None)
     p.set_defaults(func=cmd_epistemic_experiment)
 
+    from . import expl_cli, gain_cli
+
+    gain_cli.add_commands(sub)
+    expl_cli.add_commands(sub)
+
     ns = ap.parse_args(argv)
-    ns.func(ns)
+    try:
+        ns.func(ns)
+    except (ValueError, OSError, tc.TKFSecurityError) as exc:
+        ap.error(str(exc))
 
 
 if __name__ == "__main__":

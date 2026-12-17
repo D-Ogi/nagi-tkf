@@ -173,6 +173,41 @@ class TestFourMilestonesAndCrucialExperiment(unittest.TestCase):
         self.assertEqual(sweep[6000]["concept_verified"], 16)
         self.assertGreater(sweep[6000]["baseline_total_ops"], 3 * sweep[6000]["concept_total_ops"])
 
+    def test_external_transfer_task_17_product_of_powers(self) -> None:
+        """Out-of-distribution transfer check: maximize x^4 * (13 - x)^3 on (0, 13) -> x* = 52/7."""
+        from nagi_tkf import core, hidden_eval_suite as hs
+
+        frozen_pkg = de.run_phase1_concept_discovery()
+        x = ek.e_var("x")
+        task17 = hs.HiddenOptimizationTask(
+            task_id="opt:17",
+            tier="composite",
+            description="Maximize product of powers x^4 * (13 - x)^3 on 0 < x < 13",
+            objective=ek.e_mul(ek.e_pow(x, 4), ek.e_pow(ek.e_sub(ek.e_const(13), x), 3)),
+            var_name="x",
+            opt_kind="max",
+            domain_constraints=({"rel": "gt", "bound": "0"}, {"rel": "lt", "bound": "13"}),
+        )
+        base_out = hs.solve_hidden_task(task17, budget_limit=1000, frozen_pkg=None)
+        conc_out = hs.solve_hidden_task(task17, budget_limit=1000, frozen_pkg=frozen_pkg)
+        self.assertTrue(base_out.verified)
+        self.assertTrue(conc_out.verified)
+        self.assertEqual(conc_out.x_star, "52/7")
+        self.assertEqual(conc_out.opt_value, "433717749504/823543")
+        self.assertEqual(base_out.x_star, conc_out.x_star)
+        self.assertEqual(base_out.opt_value, conc_out.opt_value)
+        self.assertGreater(base_out.budget_used, 3 * conc_out.budget_used)
+        assert conc_out.record is not None
+
+        # Verify independently inside a sealed native 20-section v1-rc1 container with pinned BOOT
+        base_ntkf = (REPO_ROOT / "examples" / "nagi-npt-cqa.ntkf").read_bytes()
+        sealed = core.with_epistemic_payload(base_ntkf, (*frozen_pkg.records, conc_out.record), embed_boot=True)
+        decoded = core.decode_tkf(sealed)
+        self.assertTrue(decoded.embed_boot)
+        self.assertEqual(core.encode_tkf(decoded), sealed)
+        assert decoded.verified_kb is not None
+        self.assertIn(conc_out.record.record_id, decoded.verified_kb.records)
+
 
 if __name__ == "__main__":
     unittest.main()
