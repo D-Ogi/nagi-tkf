@@ -171,6 +171,14 @@ impl Poly {
                 .unwrap_or(false)
     }
 
+    pub fn is_const(&self) -> bool {
+        self.terms.keys().all(|m| m.is_empty())
+    }
+
+    pub fn contains_var(&self, var: &str) -> bool {
+        self.terms.keys().any(|m| monomial_var_exp(m, var) > 0)
+    }
+
     pub fn vars(&self) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         for m in self.terms.keys() {

@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import dataclasses
 from fractions import Fraction
+from functools import lru_cache
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import epistemic_kernel as ek
@@ -1057,6 +1058,364 @@ class VisibleTask:
     description: str
     expr: ek.Expr
     var_name: str
+
+
+# ---- Stage 1A: Ab-Initio Formula Synthesis from Pure Algebraic Contact Specification ----
+
+DEFAULT_CONTACT_SAMPLES: Tuple[Tuple[Tuple[int, ...], int], ...] = (
+    ((3, 2, 0, 1), 2),
+    ((5, -4, 1), -3),
+    ((-1, 0, 3, 2), 1),
+    ((7,), 3),
+    ((-2, 5), -1),
+    ((1, -3, 0, 1, 2), 3),
+)
+
+
+def _poly_monic_remainder(poly: Sequence[int], divisor: Sequence[int]) -> Tuple[int, ...]:
+    """Exact integer remainder of ascending polynomial `poly` modulo monic polynomial `divisor`."""
+    if not divisor or any(type(c) is not int for c in divisor) or divisor[-1] != 1:
+        raise ek.EpistemicSecurityError("contact divisor polynomial must be monic over exact ints")
+    if any(type(c) is not int for c in poly):
+        raise ek.EpistemicSecurityError("contact dividend polynomial must use exact ints")
+    rem = list(poly) + [0] * max(0, len(divisor) - 1 - len(poly))
+    while len(rem) >= len(divisor):
+        pivot = rem[-1]
+        start = len(rem) - len(divisor)
+        if pivot != 0:
+            for k, c in enumerate(divisor):
+                rem[start + k] -= c * pivot
+        rem.pop()
+    return tuple(rem)
+
+
+def algebraic_contact_linear_coeff(poly_coeffs: Sequence[int], point: int) -> int:
+    """Return the linear coefficient `s` of the unique line `b + s*z` having 2nd-order contact with P(z) at `point`.
+
+    Defined strictly by polynomial divisibility `(z - point)^2 | (P(z) - (b + s*z))`,
+    computed via exact integer division by `(point^2, -2*point, 1)` with zero limits
+    or pre-programmed formulas.
+    """
+    if type(point) is not int:
+        raise ek.EpistemicSecurityError("contact point must be an exact int")
+    clean_poly: List[int] = []
+    for c in poly_coeffs:
+        if type(c) is not int:
+            raise ek.EpistemicSecurityError("polynomial coefficients must be exact ints")
+        clean_poly.append(c)
+    rem = _poly_monic_remainder(clean_poly, (point * point, -2 * point, 1))
+    return int(rem[1]) if len(rem) > 1 else 0
+
+
+@dataclasses.dataclass(frozen=True)
+class ContactSynthesisCandidate:
+    tree: Any
+    uses_limit: bool
+    expression: str
+    size: int
+
+
+@dataclasses.dataclass(frozen=True)
+class ContactSynthesisResult:
+    """Deterministic result of Stage 1A bounded grammar synthesis from algebraic contact targets."""
+
+    training_samples: Tuple[Tuple[Tuple[int, ...], int, int], ...]
+    tested_count: int
+    without_limit_count: int
+    counts_by_filter: Tuple[int, ...]
+    surviving_without_limit: int
+    survivors: Tuple[ContactSynthesisCandidate, ...]
+    chosen: Optional[ContactSynthesisCandidate]
+
+
+def decode_contact_tree_to_expr(
+    tree: Any,
+    uses_limit: bool,
+    var_name: str,
+    curve_expr: ek.Expr,
+    *,
+    limit_var: str = "h",
+) -> ek.Expr:
+    """Generically translate ANY synthesized grammar tree into an `ek.Expr` over `(curve_expr, var_name)`."""
+    if type(uses_limit) is not bool:
+        raise ek.EpistemicSecurityError("uses_limit must be bool")
+    ek.validate_expr(curve_expr, allow_holes=False)
+    v_node = ek.e_var(var_name)
+    h_node = ek.e_var(limit_var)
+    if uses_limit and (limit_var == var_name or limit_var in ek.free_vars(curve_expr)):
+        raise ek.EpistemicSecurityError(
+            f"limit_var {limit_var!r} must be distinct from var_name and free variables of curve_expr"
+        )
+    op_map = {"+": ek.e_add, "-": ek.e_sub, "*": ek.e_mul, "/": ek.e_div}
+
+    def _emit(node: Any, depth: int = 0) -> ek.Expr:
+        if depth > ek.MAX_AST_DEPTH:
+            raise ek.EpistemicSecurityError("contact grammar tree exceeds max depth")
+        if type(node) is str:
+            if node == "x":
+                return v_node
+            if node == "h":
+                if not uses_limit:
+                    raise ek.EpistemicSecurityError("unbound 'h' atom forbidden when uses_limit is False")
+                return h_node
+            if node == "1":
+                return ek.e_const(1)
+            raise ek.EpistemicSecurityError(f"unknown grammar atom: {node!r}")
+        if type(node) not in (tuple, list) or not node:
+            raise ek.EpistemicSecurityError(f"malformed grammar tree node: {node!r}")
+        tag = node[0]
+        if tag == "F":
+            if len(node) != 2:
+                raise ek.EpistemicSecurityError(f"unary F node requires arity 2, got {len(node)}")
+            return ek.subst_expr(curve_expr, var_name, _emit(node[1], depth + 1))
+        if type(tag) is str and tag in op_map:
+            if len(node) != 3:
+                raise ek.EpistemicSecurityError(f"binary {tag!r} node requires arity 3, got {len(node)}")
+            return op_map[tag](_emit(node[1], depth + 1), _emit(node[2], depth + 1))
+        raise ek.EpistemicSecurityError(f"unknown grammar node tag: {tag!r}")
+
+    body = _emit(tree)
+    return ek.e_lim(limit_var, ek.e_const(0), body) if uses_limit else body
+
+
+def synthesize_operator_from_contact_spec(
+    targets: Optional[Sequence[Tuple[Sequence[int], int, int]]] = None,
+    *,
+    samples: Sequence[Tuple[Sequence[int], int]] = DEFAULT_CONTACT_SAMPLES,
+) -> ContactSynthesisResult:
+    """Ab-initio bounded grammar search from pure algebraic target values (zero pre-written templates).
+
+    Searches all syntax trees up to 3 leaves over atoms `{"x", "h", "1"}`, unary function
+    application `F(t)` (where `t` is an atom or binary combination of atoms), and binary
+    arithmetic `{"+", "-", "*", "/"}`. Trees independent of `h` are evaluated directly
+    without a limit; trees mentioning `h` are evaluated as exact integer rational functions
+    in `h` under exact lowest-power `lim(h -> 0)` cancellation.
+    """
+    if targets is not None:
+        points: List[Tuple[Tuple[int, ...], int, int]] = []
+        for p, a, val in targets:
+            if type(a) is not int or type(val) is not int or any(type(c) is not int for c in p):
+                raise ek.EpistemicSecurityError("contact synthesis targets must use exact ints")
+            points.append((tuple(p), a, val))
+    else:
+        points = []
+        for p, a in samples:
+            if type(a) is not int or any(type(c) is not int for c in p):
+                raise ek.EpistemicSecurityError("contact synthesis samples must use exact ints")
+            points.append((tuple(p), a, algebraic_contact_linear_coeff(p, a)))
+    if not points:
+        raise ek.EpistemicSecurityError("contact synthesis requires at least one sample")
+
+    ops = "+-*/"
+    syms = ("x", "h", "1")
+
+    def _trim(c: List[int]) -> Tuple[int, ...]:
+        while c and c[-1] == 0:
+            c.pop()
+        return tuple(c)
+
+    @lru_cache(maxsize=16384)
+    def _prod(p: Tuple[int, ...], q: Tuple[int, ...]) -> Tuple[int, ...]:
+        if not p or not q:
+            return ()
+        out = [0] * (len(p) + len(q) - 1)
+        for i, a in enumerate(p):
+            if a:
+                for j, b in enumerate(q):
+                    out[i + j] += a * b
+        return tuple(out)
+
+    @lru_cache(maxsize=16384)
+    def _plus(p: Tuple[int, ...], q: Tuple[int, ...], sign: int) -> Tuple[int, ...]:
+        v = list(p) + [0] * max(0, len(q) - len(p))
+        for k, b in enumerate(q):
+            v[k] += sign * b
+        return _trim(v)
+
+    def _num(n: int) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
+        return ((n,) if n else (), (1,))
+
+    @lru_cache(maxsize=65536)
+    def _comb(
+        op: str,
+        left: Optional[Tuple[Tuple[int, ...], Tuple[int, ...]]],
+        right: Optional[Tuple[Tuple[int, ...], Tuple[int, ...]]],
+    ) -> Optional[Tuple[Tuple[int, ...], Tuple[int, ...]]]:
+        if left is None or right is None:
+            return None
+        a, b = left
+        c, d = right
+        if op == "/":
+            return (_prod(a, d), _prod(b, c)) if c else None
+        if op == "*":
+            return _prod(a, c), _prod(b, d)
+        return _plus(_prod(a, d), _prod(b, c), 1 if op == "+" else -1), _prod(b, d)
+
+    @lru_cache(maxsize=65536)
+    def _matches(val: Optional[Tuple[Tuple[int, ...], Tuple[int, ...]]], want: int) -> bool:
+        if val is None:
+            return False
+        top, bot = val
+        if not bot:
+            return False
+        idx = next((k for k, v in enumerate(bot) if v), None)
+        if idx is None or any(top[:idx]):
+            return False
+        return (top[idx] if idx < len(top) else 0) == want * bot[idx]
+
+    @lru_cache(maxsize=8192)
+    def _eval(tree: Any, poly: Tuple[int, ...], pt: int) -> Optional[Tuple[Tuple[int, ...], Tuple[int, ...]]]:
+        if tree == "x":
+            return _num(pt)
+        if tree == "h":
+            return ((0, 1), (1,))
+        if tree == "1":
+            return _num(1)
+        op = tree[0]
+        arg = _eval(tree[1], poly, pt)
+        if op == "F":
+            val: Optional[Tuple[Tuple[int, ...], Tuple[int, ...]]] = _num(0)
+            for c in reversed(poly):
+                val = _comb("+", _comb("*", val, arg), _num(c))
+            return val
+        return _comb(op, arg, _eval(tree[2], poly, pt))
+
+    def _render(t: Any) -> str:
+        if isinstance(t, str):
+            return t
+        if t[0] == "F":
+            return "F(" + _render(t[1]) + ")"
+        return "(" + _render(t[1]) + t[0] + _render(t[2]) + ")"
+
+    def _size(t: Any) -> int:
+        return 1 if isinstance(t, str) else 1 + sum(_size(s) for s in t[1:])
+
+    def _bin(left: Sequence[Any], right: Sequence[Any], same: bool, reverse: bool = False):
+        for op in ops:
+            for i, a in enumerate(left):
+                for j, b in enumerate(right):
+                    if op in "+*" and ((same and j < i) or reverse):
+                        continue
+                    yield (op, a, b)
+
+    def _grammar():
+        args = list(syms) + list(_bin(syms, syms, True))
+        leaves: List[Any] = list(syms) + [("F", a) for a in args]
+        pairs = list(_bin(leaves, leaves, True))
+        yield from leaves
+        yield from pairs
+        yield from _bin(leaves, pairs, False)
+        yield from _bin(pairs, leaves, False, reverse=True)
+
+    @lru_cache(maxsize=8192)
+    def _has_h(t: Any) -> bool:
+        return t == "h" if isinstance(t, str) else any(_has_h(s) for s in t[1:])
+
+    survivors: List[ContactSynthesisCandidate] = []
+    counts = [0] * (len(points) + 1)
+    plain = 0
+    raw_eval = _eval.__wrapped__
+
+    for tree in _grammar():
+        counts[0] += 1
+        h_used = tree == "h" if isinstance(tree, str) else any(_has_h(s) for s in tree[1:])
+        if not h_used:
+            plain += 1
+        for k, (poly, pt, want) in enumerate(points, 1):
+            if not _matches(raw_eval(tree, poly, pt), want):
+                break
+            counts[k] += 1
+        else:
+            text = _render(tree)
+            survivors.append(
+                ContactSynthesisCandidate(
+                    tree=tree,
+                    uses_limit=h_used,
+                    expression=("lim(h->0) " if h_used else "") + text,
+                    size=_size(tree) + int(h_used),
+                )
+            )
+
+    survivors.sort(key=lambda c: (c.size, c.expression))
+    return ContactSynthesisResult(
+        training_samples=tuple(points),
+        tested_count=counts[0],
+        without_limit_count=plain,
+        counts_by_filter=tuple(counts),
+        surviving_without_limit=sum(1 for c in survivors if not c.uses_limit),
+        survivors=tuple(survivors),
+        chosen=survivors[0] if survivors else None,
+    )
+
+
+def build_visible_raw_curves() -> List[Tuple[str, str, str, ek.Expr, str]]:
+    """Return the 10 raw geometry and kinematics curves WITHOUT any pre-written secant quotient or limit."""
+    u0 = ek.e_var("u0")
+    t0 = ek.e_var("t0")
+    return [
+        ("vis:geo_1", "geometry", "Curve u^2", ek.e_pow(u0, 2), "u0"),
+        (
+            "vis:geo_2",
+            "geometry",
+            "Curve 3u^2 - 2u + 5",
+            ek.e_add(ek.e_sub(ek.e_mul(ek.e_const(3), ek.e_pow(u0, 2)), ek.e_mul(ek.e_const(2), u0)), ek.e_const(5)),
+            "u0",
+        ),
+        ("vis:geo_3", "geometry", "Curve u^3", ek.e_pow(u0, 3), "u0"),
+        ("vis:geo_4", "geometry", "Curve u^2 + u^3", ek.e_add(ek.e_pow(u0, 2), ek.e_pow(u0, 3)), "u0"),
+        ("vis:geo_5", "geometry", "Curve 1/u", ek.e_div(ek.e_const(1), u0), "u0"),
+        ("vis:kin_1", "kinematics", "Trajectory 5t^2", ek.e_mul(ek.e_const(5), ek.e_pow(t0, 2)), "t0"),
+        ("vis:kin_2", "kinematics", "Trajectory t^3 + 2t", ek.e_add(ek.e_pow(t0, 3), ek.e_mul(ek.e_const(2), t0)), "t0"),
+        (
+            "vis:kin_3",
+            "kinematics",
+            "Trajectory 4t^3 - 3t^2 + 7t - 1",
+            ek.e_sub(
+                ek.e_add(
+                    ek.e_sub(ek.e_mul(ek.e_const(4), ek.e_pow(t0, 3)), ek.e_mul(ek.e_const(3), ek.e_pow(t0, 2))),
+                    ek.e_mul(ek.e_const(7), t0),
+                ),
+                ek.e_const(1),
+            ),
+            "t0",
+        ),
+        ("vis:kin_4", "kinematics", "Trajectory 10/(t + 1)", ek.e_div(ek.e_const(10), ek.e_add(t0, ek.e_const(1))), "t0"),
+        (
+            "vis:kin_5",
+            "kinematics",
+            "Trajectory (t + 2)^2 * (t - 1)",
+            ek.e_mul(ek.e_pow(ek.e_add(t0, ek.e_const(2)), 2), ek.e_sub(t0, ek.e_const(1))),
+            "t0",
+        ),
+    ]
+
+
+def run_ab_initio_concept_discovery(
+    samples: Sequence[Tuple[Sequence[int], int]] = DEFAULT_CONTACT_SAMPLES,
+) -> Tuple[ContactSynthesisResult, "FrozenConceptPackage"]:
+    """Two-stage discovery: Stage 1A contact synthesis -> Stage 1B anti-unification + universal 2-jet laws."""
+    synth = synthesize_operator_from_contact_spec(samples=samples)
+    if synth.chosen is None:
+        raise ek.EpistemicSecurityError("Stage 1A contact synthesis found no surviving formula")
+    raw_curves = build_visible_raw_curves()
+    tasks = [
+        VisibleTask(
+            task_id=tid,
+            family=fam,
+            description=desc,
+            expr=decode_contact_tree_to_expr(
+                synth.chosen.tree,
+                synth.chosen.uses_limit,
+                vname,
+                curve,
+                limit_var="delta" if fam == "geometry" else "tau",
+            ),
+            var_name=vname,
+        )
+        for tid, fam, desc, curve, vname in raw_curves
+    ]
+    pkg = run_phase1_concept_discovery(visible_tasks=tasks)
+    return synth, pkg
 
 
 def build_visible_training_tasks() -> List[VisibleTask]:

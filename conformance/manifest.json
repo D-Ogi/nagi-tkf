@@ -27,16 +27,16 @@
       "total_mdl_cost": 24
     },
     {
-      "bytes": 296702,
+      "bytes": 300350,
       "cert_count": 123,
       "embed_boot": true,
-      "file_sha256": "56c86f44ec099601f73a775de4f3203184122c7202cca44e9714a442350e110f",
+      "file_sha256": "a2d395cb0f7b06d2ddc6d5520e98ea489629f59f03cb778d35f9bc8ff57b5085",
       "kb_sha256": "6c3dd5dd2178893b806036357d6a68dc34e9ef1ffdfa0e97afbe15c8f3e85099",
       "kobj_count": 90,
       "opdf_count": 3,
       "path": "../examples/nagi-tkf-discoveries.ntkf",
       "profile": "SEMANTIC_TENSOR",
-      "root_merkle_sha256": "f82accca21d5d659b5eadd7eaacf267c4f51465cfcf5d72927016006fc58555b",
+      "root_merkle_sha256": "ad4725330be4626854b7b6d8f0ca5d14d3de2ef046c4d601691fc7f3d1b5eb58",
       "total_mdl_cost": 4652
     }
   ],
@@ -178,6 +178,30 @@
       "description": "Rehashed valid-Merkle exact-length 1-byte mutation in pinned BOOT payload",
       "file_sha256": "330fadd7ae79860c31a6ce5d8f2103ad8f4dbcc79221962d19486b45e9483b1b",
       "path": "invalid/neg_24_boot_1byte_flip.ntkf"
+    },
+    {
+      "bytes": 6780,
+      "description": "Non-local 6-point central stencil claiming universal AFFINE_LAW_PROOF(mul)",
+      "file_sha256": "86b8edbef98a871892d4ef58b53383ebf63cce07a79ed837dbde8e228d0db4b2",
+      "path": "invalid/neg_25_six_point_stencil_mul.ntkf"
+    },
+    {
+      "bytes": 5694,
+      "description": "Non-local centered difference claiming universal AFFINE_LAW_PROOF(local_linear_approx)",
+      "file_sha256": "4bcf8a07067add145577de0266a087cd2b5a33d8ca6e197da8a5339162cc39c0",
+      "path": "invalid/neg_26_centered_stencil_approx.ntkf"
+    },
+    {
+      "bytes": 5888,
+      "description": "Limit operator smuggling non-local shift h*F(x+1) in AFFINE_LAW_PROOF",
+      "file_sha256": "d3ce4179812ede1bcfebfadb9cfb10273a61beee8f7c396cefc53ee23312494a",
+      "path": "invalid/neg_27_hidden_nonlocal_pole_lim.ntkf"
+    },
+    {
+      "bytes": 6529,
+      "description": "Limit operator hiding function-jet pole in denominator of AFFINE_LAW_PROOF",
+      "file_sha256": "27a4097fa11ce80fc4f2ef59b76d084e27b737f7dd00719c462c0b020d823efd",
+      "path": "invalid/neg_28_rem_denom_cancellation.ntkf"
     }
   ],
   "invalid_ntkp": [

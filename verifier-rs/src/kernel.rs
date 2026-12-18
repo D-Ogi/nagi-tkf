@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::bigint::{BigInt, BigRat};
 use crate::json::{sha256_canonical, JsonValue};
-use crate::poly::RatFunc;
+use crate::poly::{Poly, RatFunc};
 
 pub const MAX_KOBJS: usize = 512;
 pub const MAX_EXPR_AST_DEPTH: usize = 32;
@@ -16,6 +16,7 @@ pub const MAX_EXPR_AST_NODES: usize = 2048;
 pub const MAX_PROOF_STEPS: usize = 256;
 pub const MAX_OP_EXPAND_FUEL: usize = 64;
 pub const MAX_EVAL_NODES: usize = 16_384;
+pub const MAX_2JET_SITES: usize = 10;
 pub const MAX_NAME_LEN: usize = 96;
 pub const MAX_STENCIL_POINTS: usize = 16;
 pub const MAX_TEXT_LEN: usize = 4096;
@@ -2703,7 +2704,7 @@ pub fn verify_knowledge_base(records: &[KnowledgeRecord]) -> Result<KbVerificati
     })
 }
 
-fn build_poly_test_exprs() -> (JsonValue, JsonValue, JsonValue, JsonValue) {
+fn build_poly_test_exprs() -> (JsonValue, JsonValue, JsonValue) {
     let dx = expr_bin("sub", expr_var("x"), expr_var("x0"));
     let dx2 = expr_pow(dx.clone(), 2);
     let a = expr_bin(
@@ -2713,22 +2714,567 @@ fn build_poly_test_exprs() -> (JsonValue, JsonValue, JsonValue, JsonValue) {
     );
     let b = expr_bin(
         "add",
-        expr_bin("add", expr_var("B0"), expr_bin("mul", expr_var("LB"), dx.clone())),
-        expr_bin("mul", expr_var("RB"), dx2.clone()),
+        expr_bin("add", expr_var("B0"), expr_bin("mul", expr_var("LB"), dx)),
+        expr_bin("mul", expr_var("RB"), dx2),
     );
-    let g = expr_bin(
-        "add",
-        expr_bin("add", expr_var("G0"), expr_bin("mul", expr_var("LG"), dx)),
-        expr_bin("mul", expr_var("RG"), dx2),
-    );
-    let dy = expr_bin("sub", g, expr_var("G0"));
-    let dy2 = expr_pow(dy.clone(), 2);
-    let f_comp = expr_bin(
-        "add",
-        expr_bin("add", expr_var("F0"), expr_bin("mul", expr_var("LF"), dy)),
-        expr_bin("mul", expr_var("RF"), dy2),
-    );
-    (a, b, expr_var("C0"), f_comp)
+    (a, b, expr_var("C0"))
+}
+
+struct Formal2JetSyms {
+    x_sym: String,
+    f_sym: String,
+    v_x0: String,
+    v_f0: String,
+    v_lf: String,
+    v_rf: String,
+    rem_prefix: String,
+    lim_prefix: String,
+}
+
+impl Formal2JetSyms {
+    fn choose(body: &JsonValue, op_defs: &BTreeMap<String, OperatorDef>) -> Self {
+        let mut used_vars = all_vars(body);
+        let mut used_calls = BTreeSet::new();
+        collect_called_ops_in_value(body, &mut used_calls);
+        for (op_name, od) in op_defs {
+            used_calls.insert(op_name.clone());
+            if od.kind == "MACRO_SCHEMA" {
+                if let Some(ref ob) = od.body {
+                    used_vars.extend(all_vars(ob));
+                    collect_called_ops_in_value(ob, &mut used_calls);
+                }
+            }
+        }
+        let mut k = 0usize;
+        let pfx = loop {
+            let cand = format!("__j{}_", k);
+            let f_cand = format!("{}F", cand);
+            if !used_calls.contains(&f_cand) && used_vars.iter().all(|v| !v.starts_with(&cand)) {
+                break cand;
+            }
+            k += 1;
+        };
+        Self {
+            x_sym: format!("{}x", pfx),
+            f_sym: format!("{}F", pfx),
+            v_x0: format!("{}x0", pfx),
+            v_f0: format!("{}F0", pfx),
+            v_lf: format!("{}LF", pfx),
+            v_rf: format!("{}RF", pfx),
+            rem_prefix: format!("{}rem_", pfx),
+            lim_prefix: format!("{}lim_", pfx),
+        }
+    }
+
+    fn is_jet_var(&self, v: &str) -> bool {
+        v == self.v_f0
+            || v == self.v_lf
+            || v == self.v_rf
+            || v.starts_with(&self.rem_prefix)
+    }
+
+    fn poly_has_jet_var(&self, p: &Poly) -> bool {
+        p.terms
+            .keys()
+            .any(|m| m.iter().any(|(v, _)| self.is_jet_var(v)))
+    }
+
+    fn rf_has_jet_var(&self, rf: &RatFunc) -> bool {
+        self.poly_has_jet_var(&rf.num) || self.poly_has_jet_var(&rf.den)
+    }
+}
+
+struct Formal2JetResult {
+    phi: RatFunc,
+    v_x0: String,
+    v_f0: String,
+    v_lf: String,
+    v_rf: String,
+}
+
+fn pick_fresh_lim_var(lim_prefix: &str, used: &BTreeSet<String>) -> String {
+    let mut i = 0usize;
+    loop {
+        let cand = format!("{}u{}", lim_prefix, i);
+        if !used.contains(&cand) {
+            return cand;
+        }
+        i += 1;
+    }
+}
+
+fn limit_lead_poly_2jet(
+    g: &Poly,
+    v: &str,
+    target: &RatFunc,
+    lim_prefix: &str,
+) -> Result<Poly, String> {
+    if g.is_zero() {
+        return Err("zero polynomial in 2-jet limit guard".to_string());
+    }
+    if !g.contains_var(v) {
+        return Ok(g.clone());
+    }
+    if target.vars().contains(v) {
+        return Err(format!("2-jet limit target depends on bound variable '{}'", v));
+    }
+    let mut used = g.vars();
+    used.extend(target.vars());
+    used.insert(v.to_string());
+    let u = pick_fresh_lim_var(lim_prefix, &used);
+    let shift_target = target.add(&RatFunc::var(&u))?;
+    let shifted = RatFunc::from_poly(g.clone()).subst_var(v, &shift_target)?;
+    if shifted.num.is_zero() {
+        return Err("2-jet limit guard numerator vanished identically".to_string());
+    }
+    let k = shifted.num.val_var(&u);
+    let g_lead = shifted.num.div_by_var_pow(&u, k).eval_single_var_zero(&u);
+    if g_lead.is_zero() {
+        return Err("2-jet limit guard leading polynomial vanished".to_string());
+    }
+    Ok(g_lead)
+}
+
+fn eval_limit_2jet(
+    rf: &RatFunc,
+    v: &str,
+    target: &RatFunc,
+    syms: &Formal2JetSyms,
+) -> Result<RatFunc, String> {
+    if target.vars().contains(v) {
+        return Err(format!("2-jet limit target depends on bound variable '{}'", v));
+    }
+    if syms.rf_has_jet_var(target) {
+        return Err("2-jet limit target must be jet-free".to_string());
+    }
+    let den_lead = limit_lead_poly_2jet(&rf.den, v, target, &syms.lim_prefix)?;
+    if syms.poly_has_jet_var(&den_lead) {
+        return Err("2-jet limit denominator leading term depends on function jet".to_string());
+    }
+
+    let mut used = rf.vars();
+    used.extend(target.vars());
+    used.insert(v.to_string());
+    let u = pick_fresh_lim_var(&syms.lim_prefix, &used);
+
+    let shift_target = target.add(&RatFunc::var(&u))?;
+    let shifted = rf.subst_var(v, &shift_target)?;
+    if shifted.num.is_zero() {
+        return Ok(RatFunc::zero());
+    }
+    let a = shifted.num.val_var(&u);
+    let b = shifted.den.val_var(&u);
+    if a < b {
+        return Err("2-jet limit diverges (pole)".to_string());
+    }
+    let d0 = shifted.den.div_by_var_pow(&u, b).eval_single_var_zero(&u);
+    if d0.is_zero() {
+        return Err("2-jet limit denominator vanishes after cancellation".to_string());
+    }
+    if syms.poly_has_jet_var(&d0) {
+        return Err("2-jet limit denominator depends on function jet".to_string());
+    }
+    if a > b {
+        return Ok(RatFunc::zero());
+    }
+    let n0 = shifted.num.div_by_var_pow(&u, a).eval_single_var_zero(&u);
+    RatFunc::new(n0, d0)
+}
+
+enum JetTask<'a> {
+    Eval(ExprRef<'a>),
+    Bin(&'static str),
+    Pow(i32),
+    FinishFormalF,
+    AfterLimTarget(String),
+    FinishLim(String),
+}
+
+/// Strictly iterative Formal 2-Jet Evaluator certifying universal 2-jet locality
+/// of a 2-param `MACRO_SCHEMA` over all regular rational functions (Spec Section 6.5.2).
+fn eval_formal_2jet_operator(
+    op_def: &OperatorDef,
+    op_defs: &BTreeMap<String, OperatorDef>,
+) -> Result<Formal2JetResult, String> {
+    if op_def.kind != "MACRO_SCHEMA" || op_def.params.len() != 2 {
+        return Err("formal 2-jet evaluator requires a 2-param MACRO_SCHEMA".to_string());
+    }
+    let body = op_def
+        .body
+        .as_ref()
+        .ok_or("MACRO_SCHEMA missing body")?;
+
+    let syms = Formal2JetSyms::choose(body, op_defs);
+    let formal_bindings = [
+        expr_call(&syms.f_sym, vec![expr_var(&syms.x_sym)]),
+        expr_var(&syms.x_sym),
+    ];
+    let root_expr = instantiate_holes(body, &formal_bindings)?;
+    validate_expr(&root_expr, false)?;
+
+    let mut budget = EvalBudget::new();
+    let mut delta_scopes: Vec<Vec<RatFunc>> = vec![Vec::new()];
+    let mut denom_guards: Vec<Vec<Poly>> = vec![Vec::new()];
+    let mut forbid_formal_f: usize = 0;
+    let mut rem_counter: usize = 0;
+
+    let mut tasks: Vec<JetTask<'_>> = vec![JetTask::Eval(ExprRef::Borrowed(&root_expr))];
+    let mut vals: Vec<RatFunc> = Vec::new();
+
+    while let Some(task) = tasks.pop() {
+        match task {
+            JetTask::Bin(op) => {
+                let rhs = vals.pop().ok_or("2-jet stack underflow")?;
+                let lhs = vals.pop().ok_or("2-jet stack underflow")?;
+                let res = match op {
+                    "add" => lhs.add(&rhs)?,
+                    "sub" => lhs.sub(&rhs)?,
+                    "mul" => lhs.mul(&rhs)?,
+                    "div" => {
+                        if rhs.num.is_zero() {
+                            return Err("division by zero in formal 2-jet evaluator".to_string());
+                        }
+                        if !rhs.num.is_const() {
+                            denom_guards
+                                .last_mut()
+                                .ok_or("2-jet denom_guards scope underflow")?
+                                .push(rhs.num.clone());
+                        }
+                        lhs.div(&rhs)?
+                    }
+                    _ => unreachable!(),
+                };
+                vals.push(res);
+            }
+            JetTask::Pow(exp) => {
+                let base = vals.pop().ok_or("2-jet stack underflow")?;
+                if exp < 0 {
+                    if base.num.is_zero() {
+                        return Err("zero raised to negative power in formal 2-jet evaluator".to_string());
+                    }
+                    if !base.num.is_const() {
+                        denom_guards
+                            .last_mut()
+                            .ok_or("2-jet denom_guards scope underflow")?
+                            .push(base.num.clone());
+                    }
+                }
+                vals.push(base.pow_i32(exp)?);
+            }
+            JetTask::FinishFormalF => {
+                if forbid_formal_f == 0 {
+                    return Err("2-jet forbid_formal_f underflow".to_string());
+                }
+                forbid_formal_f -= 1;
+                let arg_rf = vals.pop().ok_or("2-jet stack underflow")?;
+                if syms.rf_has_jet_var(&arg_rf) {
+                    return Err("formal function argument must be jet-free".to_string());
+                }
+                let delta = arg_rf.sub(&RatFunc::var(&syms.v_x0))?;
+                delta_scopes
+                    .last_mut()
+                    .ok_or("2-jet delta_scopes underflow")?
+                    .push(delta.clone());
+                if delta.is_zero() {
+                    vals.push(RatFunc::var(&syms.v_f0));
+                } else {
+                    if rem_counter >= MAX_2JET_SITES {
+                        return Err(format!(
+                            "formal 2-jet evaluation sites exceed MAX_2JET_SITES ({})",
+                            MAX_2JET_SITES
+                        ));
+                    }
+                    let rem_var = format!("{}{}", syms.rem_prefix, rem_counter);
+                    rem_counter += 1;
+                    let d2 = delta.mul(&delta)?;
+                    let d3 = d2.mul(&delta)?;
+                    let jet_val = RatFunc::var(&syms.v_f0)
+                        .add(&RatFunc::var(&syms.v_lf).mul(&delta)?)?
+                        .add(&RatFunc::var(&syms.v_rf).mul(&d2)?)?
+                        .add(&RatFunc::var(&rem_var).mul(&d3)?)?;
+                    vals.push(jet_val);
+                }
+            }
+            JetTask::AfterLimTarget(v) => {
+                if forbid_formal_f == 0 {
+                    return Err("2-jet forbid_formal_f underflow".to_string());
+                }
+                forbid_formal_f -= 1;
+                let target_rf = vals.last().ok_or("2-jet stack underflow")?;
+                if syms.rf_has_jet_var(target_rf) {
+                    return Err("2-jet limit target must be jet-free".to_string());
+                }
+                if target_rf.vars().contains(&v) {
+                    return Err(format!("2-jet limit target depends on bound variable '{}'", v));
+                }
+                delta_scopes.push(Vec::new());
+                denom_guards.push(Vec::new());
+            }
+            JetTask::FinishLim(v) => {
+                let body_rf = vals.pop().ok_or("2-jet stack underflow")?;
+                let target_rf = vals.pop().ok_or("2-jet stack underflow")?;
+                let inner_deltas = delta_scopes
+                    .pop()
+                    .ok_or("2-jet delta_scopes underflow")?;
+                let inner_guards = denom_guards
+                    .pop()
+                    .ok_or("2-jet denom_guards underflow")?;
+
+                let lim_rf = eval_limit_2jet(&body_rf, &v, &target_rf, &syms)?;
+
+                let parent_deltas = delta_scopes
+                    .last_mut()
+                    .ok_or("2-jet parent delta_scopes missing")?;
+                for d in inner_deltas {
+                    let mapped_d = eval_limit_2jet(&d, &v, &target_rf, &syms)?;
+                    parent_deltas.push(mapped_d);
+                }
+
+                let parent_guards = denom_guards
+                    .last_mut()
+                    .ok_or("2-jet parent denom_guards missing")?;
+                for g in inner_guards {
+                    let mapped_g = limit_lead_poly_2jet(&g, &v, &target_rf, &syms.lim_prefix)?;
+                    if !mapped_g.is_const() {
+                        parent_guards.push(mapped_g);
+                    }
+                }
+
+                vals.push(lim_rf);
+            }
+            JetTask::Eval(eref) => {
+                budget.charge_node()?;
+                let op = eref
+                    .as_val()
+                    .as_object()
+                    .and_then(|m| m.get("op"))
+                    .and_then(|v| v.as_str())
+                    .ok_or("Expr missing op")?;
+                match op {
+                    "const" => {
+                        let r = parse_exact_rational(jget(eref.as_val(), "val")?)?;
+                        vals.push(RatFunc::from_rat(r));
+                    }
+                    "var" => {
+                        let name = jget(eref.as_val(), "name")?.as_str().ok_or("var missing name")?;
+                        if name == syms.x_sym {
+                            vals.push(RatFunc::var(&syms.v_x0));
+                        } else {
+                            vals.push(RatFunc::var(name));
+                        }
+                    }
+                    "add" | "sub" | "mul" | "div" => {
+                        let op_static: &'static str = match op {
+                            "add" => "add",
+                            "sub" => "sub",
+                            "mul" => "mul",
+                            "div" => "div",
+                            _ => unreachable!(),
+                        };
+                        tasks.push(JetTask::Bin(op_static));
+                        match eref {
+                            ExprRef::Borrowed(v) => {
+                                let args = jget(v, "args")?.as_array().ok_or("binary op missing args")?;
+                                tasks.push(JetTask::Eval(ExprRef::Borrowed(&args[1])));
+                                tasks.push(JetTask::Eval(ExprRef::Borrowed(&args[0])));
+                            }
+                            ExprRef::Owned(JsonValue::Object(mut m)) => {
+                                let Some(JsonValue::Array(mut args)) = m.remove("args") else {
+                                    return Err("binary op missing args".to_string());
+                                };
+                                let a1 = args.pop().ok_or("binary op args len < 2")?;
+                                let a0 = args.pop().ok_or("binary op args len < 2")?;
+                                tasks.push(JetTask::Eval(ExprRef::Owned(a1)));
+                                tasks.push(JetTask::Eval(ExprRef::Owned(a0)));
+                            }
+                            _ => return Err("Expr must be object".to_string()),
+                        }
+                    }
+                    "pow" => {
+                        let exp = jget(eref.as_val(), "exp")?
+                            .as_i64()
+                            .ok_or("pow.exp must be int")? as i32;
+                        tasks.push(JetTask::Pow(exp));
+                        match eref {
+                            ExprRef::Borrowed(v) => {
+                                tasks.push(JetTask::Eval(ExprRef::Borrowed(jget(v, "base")?)));
+                            }
+                            ExprRef::Owned(JsonValue::Object(mut m)) => {
+                                let base = m.remove("base").ok_or("pow missing base")?;
+                                tasks.push(JetTask::Eval(ExprRef::Owned(base)));
+                            }
+                            _ => return Err("Expr must be object".to_string()),
+                        }
+                    }
+                    "subst" => {
+                        budget.charge_expansion()?;
+                        let v = eref.as_val();
+                        let var = jget(v, "var")?.as_str().ok_or("subst missing var")?;
+                        let expanded = subst_expr(jget(v, "body")?, var, jget(v, "repl")?)?;
+                        validate_expr(&expanded, false)?;
+                        tasks.push(JetTask::Eval(ExprRef::Owned(expanded)));
+                    }
+                    "lim" => {
+                        let var = jget(eref.as_val(), "var")?
+                            .as_str()
+                            .ok_or("lim missing var")?
+                            .to_string();
+                        tasks.push(JetTask::FinishLim(var.clone()));
+                        match eref {
+                            ExprRef::Borrowed(v) => {
+                                tasks.push(JetTask::Eval(ExprRef::Borrowed(jget(v, "body")?)));
+                                tasks.push(JetTask::AfterLimTarget(var));
+                                tasks.push(JetTask::Eval(ExprRef::Borrowed(jget(v, "target")?)));
+                            }
+                            ExprRef::Owned(JsonValue::Object(mut m)) => {
+                                let body = m.remove("body").ok_or("lim missing body")?;
+                                let target = m.remove("target").ok_or("lim missing target")?;
+                                tasks.push(JetTask::Eval(ExprRef::Owned(body)));
+                                tasks.push(JetTask::AfterLimTarget(var));
+                                tasks.push(JetTask::Eval(ExprRef::Owned(target)));
+                            }
+                            _ => return Err("Expr must be object".to_string()),
+                        }
+                        forbid_formal_f += 1;
+                    }
+                    "call" => {
+                        let name = jget(eref.as_val(), "name")?
+                            .as_str()
+                            .ok_or("call missing name")?;
+                        if name == syms.f_sym {
+                            if forbid_formal_f != 0 {
+                                return Err(
+                                    "nested formal function call or formal function inside limit target is forbidden"
+                                        .to_string(),
+                                );
+                            }
+                            let args_len = jget(eref.as_val(), "args")?
+                                .as_array()
+                                .ok_or("call missing args")?
+                                .len();
+                            if args_len != 1 {
+                                return Err("formal function call requires exactly 1 argument".to_string());
+                            }
+                            tasks.push(JetTask::FinishFormalF);
+                            match eref {
+                                ExprRef::Borrowed(v) => {
+                                    let args = jget(v, "args")?.as_array().ok_or("call missing args")?;
+                                    tasks.push(JetTask::Eval(ExprRef::Borrowed(&args[0])));
+                                }
+                                ExprRef::Owned(JsonValue::Object(mut m)) => {
+                                    let Some(JsonValue::Array(mut args)) = m.remove("args") else {
+                                        return Err("call missing args".to_string());
+                                    };
+                                    let arg0 = args.remove(0);
+                                    tasks.push(JetTask::Eval(ExprRef::Owned(arg0)));
+                                }
+                                _ => return Err("Expr must be object".to_string()),
+                            }
+                            forbid_formal_f += 1;
+                        } else {
+                            budget.charge_expansion()?;
+                            let args = jget(eref.as_val(), "args")?
+                                .as_array()
+                                .ok_or("call missing args")?;
+                            let od = op_defs
+                                .get(name)
+                                .ok_or_else(|| format!("undeclared operator '{}'", name))?;
+                            if od.kind != "MACRO_SCHEMA" {
+                                return Err(format!(
+                                    "formal 2-jet evaluator forbids ALGEBRA_EXTENSION call '{}'",
+                                    name
+                                ));
+                            }
+                            if args.len() != od.params.len() {
+                                return Err(format!(
+                                    "operator '{}' expects {} args, got {}",
+                                    name,
+                                    od.params.len(),
+                                    args.len()
+                                ));
+                            }
+                            let ob = od.body.as_ref().ok_or("MACRO_SCHEMA missing body")?;
+                            let expanded = instantiate_holes(ob, args)?;
+                            validate_expr(&expanded, false)?;
+                            tasks.push(JetTask::Eval(ExprRef::Owned(expanded)));
+                        }
+                    }
+                    _ => return Err(format!("invalid Expr op '{}'", op)),
+                }
+            }
+        }
+    }
+
+    if vals.len() != 1
+        || delta_scopes.len() != 1
+        || denom_guards.len() != 1
+        || forbid_formal_f != 0
+    {
+        return Err("formal 2-jet evaluator internal stack imbalance".to_string());
+    }
+
+    // Top-level finality checks (Spec Section 6.5.2):
+    // 1. Infinitesimal locality: every top-level shift delta MUST equal 0.
+    for d in &delta_scopes[0] {
+        if !d.is_zero() {
+            return Err(
+                "formal 2-jet operator evaluates function at non-local offset (delta != 0)"
+                    .to_string(),
+            );
+        }
+    }
+    // 2. Every top-level denominator guard MUST be jet-free.
+    for g in &denom_guards[0] {
+        if syms.poly_has_jet_var(g) {
+            return Err(
+                "formal 2-jet operator denominator guard depends on function jet".to_string(),
+            );
+        }
+    }
+    // 3. Resulting phi MUST have zero remainder vars, vars subset of {v_x0, v_f0, v_lf, v_rf},
+    //    and jet-free denominator.
+    let phi = vals
+        .pop()
+        .ok_or("formal 2-jet evaluator internal stack imbalance")?;
+    for v in phi.vars() {
+        if v.starts_with(&syms.rem_prefix) {
+            return Err(format!(
+                "formal 2-jet result depends on cubic remainder variable '{}'",
+                v
+            ));
+        }
+        if v != syms.v_x0 && v != syms.v_f0 && v != syms.v_lf && v != syms.v_rf {
+            return Err(format!(
+                "formal 2-jet result contains unexpected free variable '{}'",
+                v
+            ));
+        }
+    }
+    if syms.poly_has_jet_var(&phi.den) {
+        return Err("formal 2-jet result denominator depends on function jet".to_string());
+    }
+
+    Ok(Formal2JetResult {
+        phi,
+        v_x0: syms.v_x0,
+        v_f0: syms.v_f0,
+        v_lf: syms.v_lf,
+        v_rf: syms.v_rf,
+    })
+}
+
+fn subst_2jet(
+    jet: &Formal2JetResult,
+    f0_rf: RatFunc,
+    lf_rf: RatFunc,
+    rf_rf: RatFunc,
+) -> Result<RatFunc, String> {
+    let mut subs = BTreeMap::new();
+    subs.insert(jet.v_x0.clone(), RatFunc::var("x0"));
+    subs.insert(jet.v_f0.clone(), f0_rf);
+    subs.insert(jet.v_lf.clone(), lf_rf);
+    subs.insert(jet.v_rf.clone(), rf_rf);
+    jet.phi.subst_multi(&subs)
 }
 
 fn verify_step(
@@ -2778,22 +3324,74 @@ fn verify_affine_law_proof(
     if op_def.kind != "MACRO_SCHEMA" || op_def.params.len() != 2 {
         return Err("AFFINE_LAW_PROOF requires a 2-param MACRO_SCHEMA".to_string());
     }
-    let (a, b, c, f_comp) = build_poly_test_exprs();
-    let arg = match law_kind {
-        "const" => c,
-        "id" => expr_var("x"),
-        "add" => expr_bin("add", a, b),
-        "sub" => expr_bin("sub", a, b),
-        "scale" => expr_bin("mul", c, a),
-        "mul" => expr_bin("mul", a, b),
-        "div" => expr_bin("div", a, b),
-        "chain" => f_comp,
-        "local_linear_approx" => a,
+
+    let rf_x0 = match law_kind {
+        "const" => {
+            let target_call = expr_call(op_id, vec![expr_var("C0"), expr_var("x")]);
+            eval_expr_exact(&target_call, op_defs)?.subst_var("x", &RatFunc::var("x0"))?
+        }
+        "id" => {
+            let target_call = expr_call(op_id, vec![expr_var("x"), expr_var("x")]);
+            eval_expr_exact(&target_call, op_defs)?.subst_var("x", &RatFunc::var("x0"))?
+        }
+        "local_linear_approx" | "add" | "sub" | "scale" | "mul" | "div" | "chain" => {
+            let jet = eval_formal_2jet_operator(op_def, op_defs)?;
+            let a0 = RatFunc::var("A0");
+            let la = RatFunc::var("LA");
+            let ra = RatFunc::var("RA");
+            let b0 = RatFunc::var("B0");
+            let lb = RatFunc::var("LB");
+            let rb = RatFunc::var("RB");
+            let (f0_rf, lf_rf, rf_rf) = match law_kind {
+                "local_linear_approx" => (a0, la, ra),
+                "add" => (a0.add(&b0)?, la.add(&lb)?, ra.add(&rb)?),
+                "sub" => (a0.sub(&b0)?, la.sub(&lb)?, ra.sub(&rb)?),
+                "scale" => {
+                    let c0 = RatFunc::var("C0");
+                    (c0.mul(&a0)?, c0.mul(&la)?, c0.mul(&ra)?)
+                }
+                "mul" => {
+                    let f0 = a0.mul(&b0)?;
+                    let lf = la.mul(&b0)?.add(&a0.mul(&lb)?)?;
+                    let rf = ra
+                        .mul(&b0)?
+                        .add(&la.mul(&lb)?)?
+                        .add(&a0.mul(&rb)?)?;
+                    (f0, lf, rf)
+                }
+                "div" => {
+                    let b0_2 = b0.pow_i32(2)?;
+                    let b0_3 = b0.pow_i32(3)?;
+                    let lb_2 = lb.pow_i32(2)?;
+                    let f0 = a0.div(&b0)?;
+                    let lf = la.mul(&b0)?.sub(&a0.mul(&lb)?)?.div(&b0_2)?;
+                    let rf = ra
+                        .mul(&b0_2)?
+                        .sub(&la.mul(&lb)?.mul(&b0)?)?
+                        .sub(&a0.mul(&rb)?.mul(&b0)?)?
+                        .add(&a0.mul(&lb_2)?)?
+                        .div(&b0_3)?;
+                    (f0, lf, rf)
+                }
+                "chain" => {
+                    let f0 = RatFunc::var("F0");
+                    let lf_var = RatFunc::var("LF");
+                    let rf_var = RatFunc::var("RF");
+                    let lg = RatFunc::var("LG");
+                    let rg = RatFunc::var("RG");
+                    let lf = lf_var.mul(&lg)?;
+                    let rf = lf_var
+                        .mul(&rg)?
+                        .add(&rf_var.mul(&lg.pow_i32(2)?)?)?;
+                    (f0, lf, rf)
+                }
+                _ => unreachable!(),
+            };
+            subst_2jet(&jet, f0_rf, lf_rf, rf_rf)?
+        }
         _ => return Err(format!("unknown law_kind '{}'", law_kind)),
     };
-    let target_call = expr_call(op_id, vec![arg, expr_var("x")]);
-    let rf = eval_expr_exact(&target_call, op_defs)?;
-    let rf_x0 = rf.subst_var("x", &RatFunc::var("x0"))?;
+
     let claimed = eval_expr_exact(&step["claimed_rhs"], op_defs)?;
     if !rf_x0.eq_exact(&claimed)? {
         return Err("AFFINE_LAW_PROOF claimed_rhs mismatch".to_string());
@@ -2869,9 +3467,16 @@ fn verify_induction_power_proof(
         );
     }
 
-    let (a, _, _, _) = build_poly_test_exprs();
-    let base_call = expr_call(op_id, vec![expr_pow(a, 1), expr_var("x")]);
-    let base_val = eval_expr_exact(&base_call, op_defs)?.subst_var("x", &RatFunc::var("x0"))?;
+    let op_def = op_defs
+        .get(op_id)
+        .ok_or_else(|| format!("unknown op_id '{}'", op_id))?;
+    let jet = eval_formal_2jet_operator(op_def, op_defs)?;
+    let base_val = subst_2jet(
+        &jet,
+        RatFunc::var("A0"),
+        RatFunc::var("LA"),
+        RatFunc::var("RA"),
+    )?;
     let base_rhs = eval_expr_exact(&step["base_rhs"], op_defs)?;
     let la = RatFunc::var("LA");
     if !base_val.eq_exact(&base_rhs)? || !base_rhs.eq_exact(&la)? {
@@ -4562,7 +5167,15 @@ fn verify_dual_extension_soundness(
         return Err("DUAL_EXTENSION_SOUNDNESS generators set mismatch".to_string());
     }
 
-    let (a, b, c, _) = build_poly_test_exprs();
+    let jet = eval_formal_2jet_operator(ref_def, op_defs)?;
+    if !jet.phi.eq_exact(&RatFunc::var(&jet.v_lf))? {
+        return Err(
+            "DUAL_EXTENSION_SOUNDNESS reference macro does not certify as universal first derivative"
+                .to_string(),
+        );
+    }
+
+    let (a, b, c) = build_poly_test_exprs();
     let cases = [
         c,
         expr_var("x"),
@@ -5731,5 +6344,462 @@ mod tests {
         assert!(bad_axiom.structural_sha256().is_err());
         assert!(bad_axiom.mdl_cost().is_err());
         assert!(verify_knowledge_base(&[bad_axiom]).is_err());
+    }
+
+    fn t_const(v: i64) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("op".to_string(), JsonValue::Str("const".to_string()));
+        m.insert("val".to_string(), JsonValue::Int(BigInt::from_i64(v)));
+        JsonValue::Object(m)
+    }
+
+    fn t_hole(idx: usize) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("op".to_string(), JsonValue::Str("hole".to_string()));
+        m.insert("idx".to_string(), JsonValue::Int(BigInt::from_usize(idx)));
+        JsonValue::Object(m)
+    }
+
+    fn t_subst(var: &str, body: JsonValue, repl: JsonValue) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("op".to_string(), JsonValue::Str("subst".to_string()));
+        m.insert("var".to_string(), JsonValue::Str(var.to_string()));
+        m.insert("body".to_string(), body);
+        m.insert("repl".to_string(), repl);
+        JsonValue::Object(m)
+    }
+
+    fn t_lim(var: &str, target: JsonValue, body: JsonValue) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("op".to_string(), JsonValue::Str("lim".to_string()));
+        m.insert("var".to_string(), JsonValue::Str(var.to_string()));
+        m.insert("target".to_string(), target);
+        m.insert("body".to_string(), body);
+        JsonValue::Object(m)
+    }
+
+    fn t_f_at(point: JsonValue) -> JsonValue {
+        t_subst("__param_1", t_hole(0), point)
+    }
+
+    fn t_f_shift(delta: JsonValue) -> JsonValue {
+        t_f_at(expr_bin("add", t_hole(1), delta))
+    }
+
+    fn t_macro_2(op_id: &str, body: JsonValue) -> OperatorDef {
+        let mut m = BTreeMap::new();
+        m.insert("op_id".to_string(), JsonValue::Str(op_id.to_string()));
+        m.insert("kind".to_string(), JsonValue::Str("MACRO_SCHEMA".to_string()));
+        m.insert(
+            "params".to_string(),
+            JsonValue::Array(vec![
+                JsonValue::Str("f".to_string()),
+                JsonValue::Str("x".to_string()),
+            ]),
+        );
+        m.insert("body".to_string(), body);
+        OperatorDef::from_json(&JsonValue::Object(m)).unwrap()
+    }
+
+    fn t_affine_step(op_id: &str, law_kind: &str, claimed_rhs: JsonValue) -> BTreeMap<String, JsonValue> {
+        let mut m = BTreeMap::new();
+        m.insert("rule".to_string(), JsonValue::Str("AFFINE_LAW_PROOF".to_string()));
+        m.insert("op_id".to_string(), JsonValue::Str(op_id.to_string()));
+        m.insert("law_kind".to_string(), JsonValue::Str(law_kind.to_string()));
+        m.insert("claimed_rhs".to_string(), claimed_rhs);
+        m
+    }
+
+    #[test]
+    fn formal_2jet_accepts_valid_local_operators_and_laws() {
+        let h = expr_var("h");
+
+        // 1. Forward difference derivative
+        let fwd_body = t_lim(
+            "h",
+            t_const(0),
+            expr_bin("div", expr_bin("sub", t_f_shift(h.clone()), t_hole(0)), h.clone()),
+        );
+        let fwd_op = t_macro_2("op:D_fwd", fwd_body);
+        let mut ops = BTreeMap::new();
+        ops.insert("op:D_fwd".to_string(), fwd_op.clone());
+
+        let jet_fwd = eval_formal_2jet_operator(&fwd_op, &ops).unwrap();
+        assert!(jet_fwd.phi.eq_exact(&RatFunc::var(&jet_fwd.v_lf)).unwrap());
+
+        // Verify all 9 AFFINE_LAW_PROOF laws on forward difference derivative.
+        assert!(verify_affine_law_proof(&t_affine_step("op:D_fwd", "const", t_const(0)), &ops).is_ok());
+        assert!(verify_affine_law_proof(&t_affine_step("op:D_fwd", "id", t_const(1)), &ops).is_ok());
+        assert!(verify_affine_law_proof(&t_affine_step("op:D_fwd", "local_linear_approx", expr_var("LA")), &ops).is_ok());
+        assert!(verify_affine_law_proof(
+            &t_affine_step("op:D_fwd", "add", expr_bin("add", expr_var("LA"), expr_var("LB"))),
+            &ops
+        ).is_ok());
+        assert!(verify_affine_law_proof(
+            &t_affine_step("op:D_fwd", "sub", expr_bin("sub", expr_var("LA"), expr_var("LB"))),
+            &ops
+        ).is_ok());
+        assert!(verify_affine_law_proof(
+            &t_affine_step("op:D_fwd", "scale", expr_bin("mul", expr_var("C0"), expr_var("LA"))),
+            &ops
+        ).is_ok());
+        let prod_rhs = expr_bin(
+            "add",
+            expr_bin("mul", expr_var("LA"), expr_var("B0")),
+            expr_bin("mul", expr_var("A0"), expr_var("LB")),
+        );
+        assert!(verify_affine_law_proof(&t_affine_step("op:D_fwd", "mul", prod_rhs), &ops).is_ok());
+        let div_rhs = expr_bin(
+            "div",
+            expr_bin(
+                "sub",
+                expr_bin("mul", expr_var("LA"), expr_var("B0")),
+                expr_bin("mul", expr_var("A0"), expr_var("LB")),
+            ),
+            expr_pow(expr_var("B0"), 2),
+        );
+        assert!(verify_affine_law_proof(&t_affine_step("op:D_fwd", "div", div_rhs), &ops).is_ok());
+        let chain_rhs = expr_bin("mul", expr_var("LF"), expr_var("LG"));
+        assert!(verify_affine_law_proof(&t_affine_step("op:D_fwd", "chain", chain_rhs), &ops).is_ok());
+
+        // 2. Backward difference derivative
+        let bwd_body = t_lim(
+            "h",
+            t_const(0),
+            expr_bin(
+                "div",
+                expr_bin("sub", t_hole(0), t_f_at(expr_bin("sub", t_hole(1), h.clone()))),
+                h.clone(),
+            ),
+        );
+        let bwd_op = t_macro_2("op:D_bwd", bwd_body);
+        let jet_bwd = eval_formal_2jet_operator(&bwd_op, &ops).unwrap();
+        assert!(jet_bwd.phi.eq_exact(&RatFunc::var(&jet_bwd.v_lf)).unwrap());
+
+        // 3. Central difference derivative
+        let cen_body = t_lim(
+            "h",
+            t_const(0),
+            expr_bin(
+                "div",
+                expr_bin(
+                    "sub",
+                    t_f_shift(h.clone()),
+                    t_f_at(expr_bin("sub", t_hole(1), h.clone())),
+                ),
+                expr_bin("mul", t_const(2), h.clone()),
+            ),
+        );
+        let cen_op = t_macro_2("op:D_cen", cen_body);
+        let jet_cen = eval_formal_2jet_operator(&cen_op, &ops).unwrap();
+        assert!(jet_cen.phi.eq_exact(&RatFunc::var(&jet_cen.v_lf)).unwrap());
+
+        // 4. 4th-order Richardson derivative: (-F(x+2h) + 8*F(x+h) - 8*F(x-h) + F(x-2h)) / (12*h)
+        let two_h = expr_bin("mul", t_const(2), h.clone());
+        let rich_num = expr_bin(
+            "add",
+            expr_bin(
+                "sub",
+                expr_bin(
+                    "sub",
+                    expr_bin("mul", t_const(8), t_f_shift(h.clone())),
+                    t_f_shift(two_h.clone()),
+                ),
+                expr_bin("mul", t_const(8), t_f_at(expr_bin("sub", t_hole(1), h.clone()))),
+            ),
+            t_f_at(expr_bin("sub", t_hole(1), two_h.clone())),
+        );
+        let rich_body = t_lim(
+            "h",
+            t_const(0),
+            expr_bin("div", rich_num, expr_bin("mul", t_const(12), h.clone())),
+        );
+        let rich_op = t_macro_2("op:D_rich4", rich_body);
+        let jet_rich = eval_formal_2jet_operator(&rich_op, &ops).unwrap();
+        assert!(jet_rich.phi.eq_exact(&RatFunc::var(&jet_rich.v_lf)).unwrap());
+
+        // 5. lim(y -> x) derivative: (F(y) - F(x)) / (y - x)
+        let lim_x_body = t_lim(
+            "y",
+            t_hole(1),
+            expr_bin(
+                "div",
+                expr_bin("sub", t_f_at(expr_var("y")), t_hole(0)),
+                expr_bin("sub", expr_var("y"), t_hole(1)),
+            ),
+        );
+        let lim_x_op = t_macro_2("op:D_limx", lim_x_body);
+        let jet_limx = eval_formal_2jet_operator(&lim_x_op, &ops).unwrap();
+        assert!(jet_limx.phi.eq_exact(&RatFunc::var(&jet_limx.v_lf)).unwrap());
+
+        // 6. 2nd-order central curvature: lim(h->0, (F(x+h) - 2*F(x) + F(x-h)) / h^2) == 2*RF
+        let curv_num = expr_bin(
+            "add",
+            expr_bin(
+                "sub",
+                t_f_shift(h.clone()),
+                expr_bin("mul", t_const(2), t_hole(0)),
+            ),
+            t_f_at(expr_bin("sub", t_hole(1), h.clone())),
+        );
+        let curv_body = t_lim(
+            "h",
+            t_const(0),
+            expr_bin("div", curv_num, expr_pow(h.clone(), 2)),
+        );
+        let curv_op = t_macro_2("op:D2", curv_body);
+        ops.insert("op:D2".to_string(), curv_op.clone());
+        let jet_curv = eval_formal_2jet_operator(&curv_op, &ops).unwrap();
+        let two_rf = RatFunc::from_rat(BigRat::from_i64(2))
+            .mul(&RatFunc::var(&jet_curv.v_rf))
+            .unwrap();
+        assert!(jet_curv.phi.eq_exact(&two_rf).unwrap());
+        assert!(verify_affine_law_proof(
+            &t_affine_step("op:D2", "local_linear_approx", expr_bin("mul", t_const(2), expr_var("RA"))),
+            &ops
+        ).is_ok());
+        // Leibniz 2nd-derivative rule: (A*B)'' = 2*(RA*B0 + LA*LB + A0*RB)
+        let d2_mul_rhs = expr_bin(
+            "mul",
+            t_const(2),
+            expr_bin(
+                "add",
+                expr_bin(
+                    "add",
+                    expr_bin("mul", expr_var("RA"), expr_var("B0")),
+                    expr_bin("mul", expr_var("LA"), expr_var("LB")),
+                ),
+                expr_bin("mul", expr_var("A0"), expr_var("RB")),
+            ),
+        );
+        assert!(verify_affine_law_proof(&t_affine_step("op:D2", "mul", d2_mul_rhs), &ops).is_ok());
+        // Chain rule for 2nd derivative: (F o G)'' = 2*(LF*RG + RF*LG^2)
+        let d2_chain_rhs = expr_bin(
+            "mul",
+            t_const(2),
+            expr_bin(
+                "add",
+                expr_bin("mul", expr_var("LF"), expr_var("RG")),
+                expr_bin("mul", expr_var("RF"), expr_pow(expr_var("LG"), 2)),
+            ),
+        );
+        assert!(verify_affine_law_proof(&t_affine_step("op:D2", "chain", d2_chain_rhs), &ops).is_ok());
+
+        // 6b. DUAL_EXTENSION_SOUNDNESS accepts op:D_fwd (phi == LF) and rejects op:D2 (phi == 2*RF)
+        let dual_ext = OperatorDef::from_json(
+            &parse_json(
+                br#"{"op_id":"op:dual","kind":"ALGEBRA_EXTENSION","params":["f","x"],"extension_spec":{"extension_kind":"DUAL_RING_Q_EPS2"}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        ops.insert("op:dual".to_string(), dual_ext);
+        let dual_ok = parse_json(
+            br#"{"rule":"DUAL_EXTENSION_SOUNDNESS","extension_op_id":"op:dual","reference_macro_op_id":"op:D_fwd","generators":["const","var","add","sub","mul","div","pow"]}"#,
+        )
+        .unwrap();
+        assert!(verify_dual_extension_soundness(dual_ok.as_object().unwrap(), &ops).is_ok());
+        let dual_d2 = parse_json(
+            br#"{"rule":"DUAL_EXTENSION_SOUNDNESS","extension_op_id":"op:dual","reference_macro_op_id":"op:D2","generators":["const","var","add","sub","mul","div","pow"]}"#,
+        )
+        .unwrap();
+        assert!(verify_dual_extension_soundness(dual_d2.as_object().unwrap(), &ops).is_err());
+
+        // 7. Prefix collision avoidance: macro using `__j0_h` picks `__j1_` cleanly
+        let coll_h = expr_var("__j0_h");
+        let coll_body = t_lim(
+            "__j0_h",
+            t_const(0),
+            expr_bin("div", expr_bin("sub", t_f_shift(coll_h.clone()), t_hole(0)), coll_h),
+        );
+        let coll_op = t_macro_2("op:D_coll", coll_body);
+        let jet_coll = eval_formal_2jet_operator(&coll_op, &ops).unwrap();
+        assert!(jet_coll.v_lf.starts_with("__j1_"));
+        assert!(jet_coll.phi.eq_exact(&RatFunc::var(&jet_coll.v_lf)).unwrap());
+
+        // 8. Concrete `const` and `id` laws ACCEPTED on non-local centered stencil,
+        //    while universal `local_linear_approx` is REJECTED.
+        let cen_stencil_body = expr_bin(
+            "div",
+            expr_bin(
+                "sub",
+                t_f_shift(t_const(1)),
+                t_f_at(expr_bin("sub", t_hole(1), t_const(1))),
+            ),
+            t_const(2),
+        );
+        let cen_stencil_op = t_macro_2("op:S_cen", cen_stencil_body);
+        ops.insert("op:S_cen".to_string(), cen_stencil_op);
+        assert!(verify_affine_law_proof(&t_affine_step("op:S_cen", "const", t_const(0)), &ops).is_ok());
+        assert!(verify_affine_law_proof(&t_affine_step("op:S_cen", "id", t_const(1)), &ops).is_ok());
+        assert!(verify_affine_law_proof(
+            &t_affine_step("op:S_cen", "local_linear_approx", expr_var("LA")),
+            &ops
+        ).is_err());
+    }
+
+    #[test]
+    fn formal_2jet_rejects_nonlocal_stencils_poles_nesting_and_site_overflow() {
+        let h = expr_var("h");
+        let mut ops = BTreeMap::new();
+
+        // Dual ring extension for DUAL_EXTENSION_SOUNDNESS checks
+        let dual_ext = OperatorDef::from_json(
+            &parse_json(
+                br#"{"op_id":"op:dual","kind":"ALGEBRA_EXTENSION","params":["f","x"],"extension_spec":{"extension_kind":"DUAL_RING_Q_EPS2"}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        ops.insert("op:dual".to_string(), dual_ext);
+
+        // 1. 6-point central stencil (exact on degree <= 5 polynomials!):
+        //    (45*F(x+1) - 45*F(x-1) - 9*F(x+2) + 9*F(x-2) + F(x+3) - F(x-3)) / 60
+        let six_pt_num = expr_bin(
+            "add",
+            expr_bin(
+                "sub",
+                expr_bin(
+                    "add",
+                    expr_bin(
+                        "sub",
+                        expr_bin(
+                            "sub",
+                            expr_bin("mul", t_const(45), t_f_shift(t_const(1))),
+                            expr_bin("mul", t_const(9), t_f_shift(t_const(2))),
+                        ),
+                        expr_bin("mul", t_const(45), t_f_at(expr_bin("sub", t_hole(1), t_const(1)))),
+                    ),
+                    expr_bin("mul", t_const(9), t_f_at(expr_bin("sub", t_hole(1), t_const(2)))),
+                ),
+                t_f_at(expr_bin("sub", t_hole(1), t_const(3))),
+            ),
+            t_f_shift(t_const(3)),
+        );
+        let six_pt_op = t_macro_2("op:S6", expr_bin("div", six_pt_num, t_const(60)));
+        ops.insert("op:S6".to_string(), six_pt_op.clone());
+        assert!(eval_formal_2jet_operator(&six_pt_op, &ops).is_err());
+
+        let prod_rhs = expr_bin(
+            "add",
+            expr_bin("mul", expr_var("LA"), expr_var("B0")),
+            expr_bin("mul", expr_var("A0"), expr_var("LB")),
+        );
+        assert!(verify_affine_law_proof(&t_affine_step("op:S6", "mul", prod_rhs), &ops).is_err());
+        assert!(verify_affine_law_proof(
+            &t_affine_step("op:S6", "local_linear_approx", expr_var("LA")),
+            &ops
+        ).is_err());
+
+        let dual_step_bad = parse_json(
+            br#"{"rule":"DUAL_EXTENSION_SOUNDNESS","extension_op_id":"op:dual","reference_macro_op_id":"op:S6","generators":["const","var","add","sub","mul","div","pow"]}"#,
+        )
+        .unwrap();
+        assert!(verify_dual_extension_soundness(dual_step_bad.as_object().unwrap(), &ops).is_err());
+
+        // 2. Hidden non-local pole: lim(h->0, (F(x+h) - F(x))/h + h*F(x+1))
+        let fwd_q = expr_bin("div", expr_bin("sub", t_f_shift(h.clone()), t_hole(0)), h.clone());
+        let hidden_nonlocal = t_macro_2(
+            "op:bad_nonlocal",
+            t_lim(
+                "h",
+                t_const(0),
+                expr_bin("add", fwd_q.clone(), expr_bin("mul", h.clone(), t_f_shift(t_const(1)))),
+            ),
+        );
+        assert!(eval_formal_2jet_operator(&hidden_nonlocal, &ops).is_err());
+
+        // 3. Remainder-pole cancellation: lim(h->0, (F(x+h)-F(x))/h + h / (rem_probe - 5))
+        //    where rem_probe = (F(x+2h) - 2*F(x+h) + 2*F(x-h) - F(x-2h)) / (2*h^3)
+        let two_h = expr_bin("mul", t_const(2), h.clone());
+        let rem_num = expr_bin(
+            "sub",
+            expr_bin(
+                "add",
+                expr_bin(
+                    "sub",
+                    t_f_shift(two_h.clone()),
+                    expr_bin("mul", t_const(2), t_f_shift(h.clone())),
+                ),
+                expr_bin("mul", t_const(2), t_f_at(expr_bin("sub", t_hole(1), h.clone()))),
+            ),
+            t_f_at(expr_bin("sub", t_hole(1), two_h)),
+        );
+        let rem_probe = expr_bin("div", rem_num, expr_bin("mul", t_const(2), expr_pow(h.clone(), 3)));
+        let rem_minus_5 = expr_bin("sub", rem_probe, t_const(5));
+
+        let rem_cancel_op = t_macro_2(
+            "op:bad_rem_cancel",
+            t_lim(
+                "h",
+                t_const(0),
+                expr_bin("add", fwd_q.clone(), expr_bin("div", h.clone(), rem_minus_5.clone())),
+            ),
+        );
+        assert!(eval_formal_2jet_operator(&rem_cancel_op, &ops).is_err());
+
+        // 4. Zero-numerator pole erasure via `div`: 0 / (rem_probe - 5)
+        let zero_div_pole = t_macro_2(
+            "op:bad_zero_div",
+            t_lim(
+                "h",
+                t_const(0),
+                expr_bin("add", fwd_q.clone(), expr_bin("div", t_const(0), rem_minus_5.clone())),
+            ),
+        );
+        assert!(eval_formal_2jet_operator(&zero_div_pole, &ops).is_err());
+
+        // 4b. Zero-numerator pole erasure via negative `pow`: 0 * (rem_probe - 5)^(-1)
+        let zero_pow_pole = t_macro_2(
+            "op:bad_zero_pow",
+            t_lim(
+                "h",
+                t_const(0),
+                expr_bin(
+                    "add",
+                    fwd_q.clone(),
+                    expr_bin("mul", t_const(0), expr_pow(rem_minus_5, -1)),
+                ),
+            ),
+        );
+        assert!(eval_formal_2jet_operator(&zero_pow_pole, &ops).is_err());
+
+        // 5. Nested F(F(x)) via subst(__param_1, hole(0), hole(0))
+        let nested_f = t_macro_2("op:bad_nested", t_subst("__param_1", t_hole(0), t_hole(0)));
+        assert!(eval_formal_2jet_operator(&nested_f, &ops).is_err());
+
+        // 6. lim(h -> F(x), ...)
+        let lim_f_target = t_macro_2("op:bad_lim_target", t_lim("h", t_hole(0), fwd_q.clone()));
+        assert!(eval_formal_2jet_operator(&lim_f_target, &ops).is_err());
+
+        // 7. > MAX_2JET_SITES (11 distinct nonzero evaluation sites) rejected,
+        //    while 10 nonzero sites + delta=0 site accepted.
+        let mut sum_11 = t_hole(0);
+        for k in 1..=11i64 {
+            sum_11 = expr_bin("add", sum_11, t_f_shift(expr_bin("mul", t_const(k), h.clone())));
+        }
+        let op_11 = t_macro_2(
+            "op:bad_11sites",
+            t_lim("h", t_const(0), expr_bin("mul", h.clone(), sum_11)),
+        );
+        assert!(eval_formal_2jet_operator(&op_11, &ops).is_err());
+
+        let mut sum_10 = t_hole(0);
+        for k in 1..=10i64 {
+            sum_10 = expr_bin("add", sum_10, t_f_shift(expr_bin("mul", t_const(k), h.clone())));
+        }
+        let op_10 = t_macro_2(
+            "op:ok_10sites",
+            t_lim("h", t_const(0), expr_bin("mul", h.clone(), sum_10)),
+        );
+        let jet_10 = eval_formal_2jet_operator(&op_10, &ops).unwrap();
+        assert!(jet_10.phi.is_zero());
+
+        // 8. Calling ALGEBRA_EXTENSION inside MACRO_SCHEMA body rejected by 2-jet evaluator.
+        let bad_ext_call = t_macro_2(
+            "op:bad_ext_call",
+            expr_call("op:dual", vec![t_hole(0), t_hole(1)]),
+        );
+        assert!(eval_formal_2jet_operator(&bad_ext_call, &ops).is_err());
     }
 }

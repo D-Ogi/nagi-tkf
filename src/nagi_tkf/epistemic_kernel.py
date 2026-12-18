@@ -65,6 +65,7 @@ MAX_BORDER_APOLARITY_ROWS = 2048
 MAX_HITTING_SET_UNIVERSE = 64
 MAX_HITTING_SET_CLAUSES = 4096
 MAX_REFUTATION_NODES = 16_384
+MAX_2JET_SITES = 10
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:-]{0,95}\Z")
 _VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,47}\Z")
@@ -1637,12 +1638,343 @@ def _verify_limit_eval_step(step: Mapping[str, Any], op_defs: Mapping[str, Opera
     return {"verified_rule": "LIMIT_EVAL"}
 
 
-def _verify_affine_law_proof_step(step: Mapping[str, Any], op_defs: Mapping[str, OperatorDef]) -> Dict[str, Any]:
-    """Verify an algebraic law for a declared OPDEF over arbitrary affine-linearizable functions.
+@dataclasses.dataclass(frozen=True)
+class _Formal2JetResult:
+    phi: RatFunc
+    v_x0: str
+    v_f0: str
+    v_lf: str
+    v_rf: str
 
-    Substitutes symbolic local affine expansions F(x+h) = F0 + L_F*h + R_F*h^2
-    and evaluates the OPDEF purely through exact polynomial limit cancellation
-    (zero hardcoded derivative rules).
+
+def _collect_all_ast_vars_and_calls(
+    exprs: Sequence[Expr],
+) -> Tuple[Set[str], Set[str]]:
+    """Iteratively collect every var name (free or bound) and call target across Expr ASTs."""
+    vars_found: Set[str] = set()
+    calls_found: Set[str] = set()
+    stack: List[Expr] = list(exprs)
+    while stack:
+        node = stack.pop()
+        op = node["op"]
+        if op == "var":
+            vars_found.add(node["name"])
+        elif op in ("add", "sub", "mul", "div"):
+            stack.append(node["args"][1])
+            stack.append(node["args"][0])
+        elif op == "pow":
+            stack.append(node["base"])
+        elif op == "subst":
+            vars_found.add(node["var"])
+            stack.append(node["body"])
+            stack.append(node["repl"])
+        elif op == "lim":
+            vars_found.add(node["var"])
+            stack.append(node["body"])
+            stack.append(node["target"])
+        elif op == "call":
+            calls_found.add(node["name"])
+            for a in reversed(node["args"]):
+                stack.append(a)
+    return vars_found, calls_found
+
+
+def _limit_lead_poly_2jet(g: Poly, var: str, target: RatFunc, lim_prefix: str) -> Poly:
+    """Compute the nonzero leading coefficient polynomial of g(var := target + u) as u -> 0."""
+    if var not in g.variables:
+        return g
+    used_vars = g.variables | target.num.variables | target.den.variables
+    shift_var = f"{lim_prefix}u"
+    idx = 0
+    while shift_var in used_vars:
+        idx += 1
+        shift_var = f"{lim_prefix}u{idx}"
+    g_rf = RatFunc.from_poly(g).subst_rat(var, target.add(RatFunc.var(shift_var)))
+    if g_rf.num.is_zero():
+        raise EpistemicSecurityError("2-jet guarded denominator vanishes identically at limit target")
+    v_ord = g_rf.num.valuation_at_zero(shift_var)
+    g_lead = g_rf.num.div_by_var_power(shift_var, v_ord).eval_var(shift_var, Fraction(0))
+    if g_lead.is_zero():
+        raise EpistemicSecurityError("2-jet guarded denominator leading term vanished")
+    return g_lead
+
+
+def _eval_limit_2jet(
+    rf: RatFunc,
+    var: str,
+    target: RatFunc,
+    is_jet_var: Callable[[str], bool],
+    lim_prefix: str,
+) -> RatFunc:
+    """Exact algebraic limit for formal 2-jet evaluation with strict jet-free denominator guard."""
+    if var in target.num.variables or var in target.den.variables:
+        raise EpistemicSecurityError("2-jet limit target must not depend on bound limit variable")
+    if any(is_jet_var(v) for v in (target.num.variables | target.den.variables)):
+        raise EpistemicSecurityError("2-jet limit target must not depend on function jet or remainder")
+    used_vars = rf.num.variables | rf.den.variables | target.num.variables | target.den.variables
+    shift_var = f"{lim_prefix}u"
+    idx = 0
+    while shift_var in used_vars:
+        idx += 1
+        shift_var = f"{lim_prefix}u{idx}"
+    # Guard pre-substitution denominator even if numerator collapses to 0
+    den_lead_pre = _limit_lead_poly_2jet(rf.den, var, target, lim_prefix)
+    if any(is_jet_var(v) for v in den_lead_pre.variables):
+        raise EpistemicSecurityError("2-jet limit denominator depends on function jet or remainder")
+    shifted = rf.subst_rat(var, target.add(RatFunc.var(shift_var)))
+    if shifted.num.is_zero():
+        return RatFunc.const(0)
+    a = shifted.num.valuation_at_zero(shift_var)
+    b = shifted.den.valuation_at_zero(shift_var)
+    if a < b:
+        raise EpistemicSecurityError(f"2-jet limit diverges as {var} -> target (pole order {b - a})")
+    d_cancel = shifted.den.div_by_var_power(shift_var, b)
+    d0 = d_cancel.eval_var(shift_var, Fraction(0))
+    if d0.is_zero():
+        raise EpistemicSecurityError("2-jet limit denominator vanished after cancellation")
+    if any(is_jet_var(v) for v in d0.variables):
+        raise EpistemicSecurityError("2-jet limit denominator depends on function jet or remainder")
+    if a > b:
+        return RatFunc.const(0)
+    n_cancel = shifted.num.div_by_var_power(shift_var, a)
+    n0 = n_cancel.eval_var(shift_var, Fraction(0))
+    return RatFunc(n0, d0)
+
+
+def _eval_formal_2jet_operator(
+    op_def: OperatorDef,
+    op_defs: Mapping[str, OperatorDef],
+) -> _Formal2JetResult:
+    """Certify universal 2-jet locality of a 2-param MACRO_SCHEMA over ALL regular Q(x).
+
+    Evaluates `op_def(F, x)` at `x = v_x0` on an uninterpreted function regular at `v_x0`:
+      F(v_x0 + delta) = v_f0 + v_lf*delta + v_rf*delta^2 + delta^3 * rem_k
+    allocating a fresh independent `rem_k` at every nonzero evaluation site, enforcing:
+      1. Every site shift `delta` limits to 0 under all enclosing `lim` binders (no non-local shifts),
+      2. Every division, negative power, and limit denominator is strictly free of jet/remainder vars,
+      3. No nested `F(F(...))` or `F(...)` inside any `lim` target,
+      4. Final value `Phi_T(v_x0, v_f0, v_lf, v_rf)` is strictly free of all `rem_k` variables.
+    """
+    if op_def.kind != "MACRO_SCHEMA" or op_def.body is None or len(op_def.params) != 2:
+        raise EpistemicSecurityError("formal 2-jet check requires a 2-parameter MACRO_SCHEMA OPDEF")
+
+    # Pick a single deterministic collision-free prefix `__j{k}_` absent from all AST vars and call names
+    bodies: List[Expr] = [op_def.body]
+    for other in op_defs.values():
+        if other.kind == "MACRO_SCHEMA" and other.body is not None:
+            bodies.append(other.body)
+    all_vars, all_calls = _collect_all_ast_vars_and_calls(bodies)
+    all_calls |= set(op_defs.keys())
+
+    k_pfx = 0
+    while True:
+        pfx = f"__j{k_pfx}_"
+        if not any(v.startswith(pfx) for v in all_vars) and f"{pfx}F" not in all_calls:
+            break
+        k_pfx += 1
+
+    x_sym = f"{pfx}x"
+    f_sym = f"{pfx}F"
+    v_x0 = f"{pfx}x0"
+    v_f0 = f"{pfx}F0"
+    v_lf = f"{pfx}LF"
+    v_rf = f"{pfx}RF"
+    rem_prefix = f"{pfx}rem_"
+    lim_prefix = f"{pfx}lim_"
+    jet_base_vars = frozenset({v_f0, v_lf, v_rf})
+    jet_output_vars = frozenset({v_x0, v_f0, v_lf, v_rf})
+
+    def _is_jet(v: str) -> bool:
+        return v in jet_base_vars or v.startswith(rem_prefix)
+
+    def _has_jet(vs: Iterable[str]) -> bool:
+        return any(_is_jet(v) for v in vs)
+
+    root_expr = instantiate_holes(op_def.body, [e_call(f_sym, [e_var(x_sym)]), e_var(x_sym)])
+    validate_expr(root_expr, allow_holes=False)
+
+    eval_b = _EvalBudget(rem_expansions=MAX_OP_EXPAND_FUEL, rem_nodes=MAX_EVAL_NODES)
+    tasks: List[Tuple[str, Any]] = [("EVAL", root_expr)]
+    vals: List[RatFunc] = []
+    delta_scopes: List[List[RatFunc]] = [[]]
+    denom_guards: List[List[Poly]] = [[]]
+    forbid_formal_f = 0
+    rem_counter = 0
+
+    while tasks:
+        kind, payload = tasks.pop()
+        if kind == "EVAL":
+            node: Expr = payload
+            eval_b.charge_node()
+            op = node["op"]
+            if op == "const":
+                vals.append(RatFunc.const(parse_exact_rational(node["val"])))
+            elif op == "var":
+                vname = node["name"]
+                vals.append(RatFunc.var(v_x0) if vname == x_sym else RatFunc.var(vname))
+            elif op in ("add", "sub", "mul", "div"):
+                tasks.append(("BIN", op))
+                tasks.append(("EVAL", node["args"][1]))
+                tasks.append(("EVAL", node["args"][0]))
+            elif op == "pow":
+                tasks.append(("POW", node["exp"]))
+                tasks.append(("EVAL", node["base"]))
+            elif op == "subst":
+                eval_b.charge_expansion()
+                reduced = subst_expr(node["body"], node["var"], node["repl"])
+                validate_expr(reduced, allow_holes=False)
+                tasks.append(("EVAL", reduced))
+            elif op == "lim":
+                tasks.append(("LIM_END", node["var"]))
+                tasks.append(("EVAL", node["body"]))
+                tasks.append(("LIM_PUSH_SCOPE", node["var"]))
+                tasks.append(("EVAL", node["target"]))
+                forbid_formal_f += 1
+            elif op == "call":
+                cname = node["name"]
+                if cname == f_sym:
+                    if forbid_formal_f > 0:
+                        raise EpistemicSecurityError(
+                            "formal function call forbidden inside limit target or nested function argument"
+                        )
+                    args = node["args"]
+                    if len(args) != 1:
+                        raise EpistemicSecurityError("formal function sentinel expects exactly 1 arg")
+                    forbid_formal_f += 1
+                    tasks.append(("FORMAL_F_END", None))
+                    tasks.append(("EVAL", args[0]))
+                else:
+                    if cname not in op_defs:
+                        raise EpistemicSecurityError(f"undeclared operator in 2-jet evaluator: {cname!r}")
+                    sub_op = op_defs[cname]
+                    if sub_op.kind != "MACRO_SCHEMA":
+                        raise EpistemicSecurityError(
+                            f"2-jet evaluator forbids ALGEBRA_EXTENSION call {cname!r}"
+                        )
+                    eval_b.charge_expansion()
+                    expanded = expand_one_op_call(node, op_defs)
+                    tasks.append(("EVAL", expanded))
+            else:
+                raise EpistemicSecurityError(f"cannot evaluate op {op!r} in 2-jet evaluator")
+        elif kind == "BIN":
+            rhs_rf = vals.pop()
+            lhs_rf = vals.pop()
+            if payload == "add":
+                vals.append(lhs_rf.add(rhs_rf))
+            elif payload == "sub":
+                vals.append(lhs_rf.sub(rhs_rf))
+            elif payload == "mul":
+                vals.append(lhs_rf.mul(rhs_rf))
+            elif payload == "div":
+                if rhs_rf.num.is_zero():
+                    raise EpistemicSecurityError("division by zero RatFunc in 2-jet evaluator")
+                if not rhs_rf.num.is_const():
+                    denom_guards[-1].append(rhs_rf.num)
+                vals.append(lhs_rf.div(rhs_rf))
+        elif kind == "POW":
+            base_rf = vals.pop()
+            exp = payload
+            if exp < 0:
+                if base_rf.num.is_zero():
+                    raise EpistemicSecurityError("negative power of zero RatFunc in 2-jet evaluator")
+                if not base_rf.num.is_const():
+                    denom_guards[-1].append(base_rf.num)
+            vals.append(base_rf.pow(exp))
+        elif kind == "FORMAL_F_END":
+            forbid_formal_f -= 1
+            arg_rf = vals.pop()
+            if _has_jet(arg_rf.num.variables | arg_rf.den.variables):
+                raise EpistemicSecurityError("formal function argument must not depend on function jet")
+            delta_rf = arg_rf.sub(RatFunc.var(v_x0))
+            delta_scopes[-1].append(delta_rf)
+            if delta_rf.is_zero():
+                vals.append(RatFunc.var(v_f0))
+            else:
+                if rem_counter >= MAX_2JET_SITES:
+                    raise EpistemicSecurityError(
+                        f"2-jet evaluation site count exceeds cap ({MAX_2JET_SITES})"
+                    )
+                rem_var = f"{rem_prefix}{rem_counter}"
+                rem_counter += 1
+                d2 = delta_rf.mul(delta_rf)
+                d3 = d2.mul(delta_rf)
+                jet_val = (
+                    RatFunc.var(v_f0)
+                    .add(RatFunc.var(v_lf).mul(delta_rf))
+                    .add(RatFunc.var(v_rf).mul(d2))
+                    .add(RatFunc.var(rem_var).mul(d3))
+                )
+                vals.append(jet_val)
+        elif kind == "LIM_PUSH_SCOPE":
+            forbid_formal_f -= 1
+            target_rf = vals[-1]
+            if _has_jet(target_rf.num.variables | target_rf.den.variables):
+                raise EpistemicSecurityError("2-jet limit target must not depend on function jet")
+            delta_scopes.append([])
+            denom_guards.append([])
+        elif kind == "LIM_END":
+            bvar: str = payload
+            body_rf = vals.pop()
+            target_rf = vals.pop()
+            inner_deltas = delta_scopes.pop()
+            inner_guards = denom_guards.pop()
+            lim_rf = _eval_limit_2jet(body_rf, bvar, target_rf, _is_jet, lim_prefix)
+            for d_rf in inner_deltas:
+                delta_scopes[-1].append(_eval_limit_2jet(d_rf, bvar, target_rf, _is_jet, lim_prefix))
+            for g_poly in inner_guards:
+                g_lead = _limit_lead_poly_2jet(g_poly, bvar, target_rf, lim_prefix)
+                if not g_lead.is_const():
+                    denom_guards[-1].append(g_lead)
+            vals.append(lim_rf)
+
+    if len(vals) != 1 or len(delta_scopes) != 1 or len(denom_guards) != 1 or forbid_formal_f != 0:
+        raise EpistemicSecurityError("2-jet evaluator stack invariant violated")
+
+    phi = vals[0]
+    for d_rf in delta_scopes[0]:
+        if not d_rf.is_zero():
+            raise EpistemicSecurityError(
+                f"operator is not infinitesimally local at x0 (non-vanishing shift {d_rf})"
+            )
+    for g_poly in denom_guards[0]:
+        if _has_jet(g_poly.variables):
+            raise EpistemicSecurityError(
+                "operator denominator depends on function jet or remainder"
+            )
+    phi_vars = phi.num.variables | phi.den.variables
+    if any(v.startswith(rem_prefix) for v in phi_vars):
+        raise EpistemicSecurityError("operator depends on uninterpreted remainder beyond 2-jet")
+    extra_vars = phi_vars - jet_output_vars
+    if extra_vars:
+        raise EpistemicSecurityError(f"2-jet operator result has unexpected variables: {sorted(extra_vars)}")
+    if _has_jet(phi.den.variables):
+        raise EpistemicSecurityError("2-jet operator output denominator depends on function jet")
+    return _Formal2JetResult(phi=phi, v_x0=v_x0, v_f0=v_f0, v_lf=v_lf, v_rf=v_rf)
+
+
+def _subst_2jet_phi(
+    res: _Formal2JetResult,
+    f0_rf: RatFunc,
+    lf_rf: RatFunc,
+    rf_rf: RatFunc,
+) -> RatFunc:
+    """Simultaneously substitute (v_x0, v_f0, v_lf, v_rf) in a certified 2-jet operator formula."""
+    return (
+        res.phi.subst_rat(res.v_x0, RatFunc.var("x0"))
+        .subst_rat(res.v_f0, f0_rf)
+        .subst_rat(res.v_lf, lf_rf)
+        .subst_rat(res.v_rf, rf_rf)
+    )
+
+
+def _verify_affine_law_proof_step(step: Mapping[str, Any], op_defs: Mapping[str, OperatorDef]) -> Dict[str, Any]:
+    """Verify an algebraic law universally over regular rational functions via formal 2-jet locality.
+
+    For `const` and `id`, evaluates `op_def` directly on the exact concrete polynomials `C0` and `x`.
+    For all universal function-space laws (`local_linear_approx`, `add`, `sub`, `scale`, `mul`,
+    `div`, `chain`), certifies universal 2-jet locality via `_eval_formal_2jet_operator` (with fresh
+    independent remainder indeterminates at every nonzero evaluation site, vanishing-shift locality,
+    and jet-free denominators), then applies the exact compound 2-jet substitution.
     """
     required = {"rule", "op_id", "law_kind", "claimed_rhs"}
     if set(step.keys()) != required:
@@ -1656,46 +1988,55 @@ def _verify_affine_law_proof_step(step: Mapping[str, Any], op_defs: Mapping[str,
     law_kind = step["law_kind"]
     claimed = _deep_copy_json(step["claimed_rhs"])
 
-    # Construct the OPDEF body with a fresh increment variable h and base variable x
-    # Verify that op_def(F, x) expands to an expression whose exact limit matches `claimed`
-    # when generic affine functions A(x) = A0 + LA*(x - x0) + RA*(x - x0)^2 are substituted!
-    x = e_var("x")
-    x0 = e_var("x0")
-    dx = e_sub(x, x0)
-    a_expr = e_add(e_add(e_var("A0"), e_mul(e_var("LA"), dx)), e_mul(e_var("RA"), e_pow(dx, 2)))
-    b_expr = e_add(e_add(e_var("B0"), e_mul(e_var("LB"), dx)), e_mul(e_var("RB"), e_pow(dx, 2)))
-    c_expr = e_var("C0")
-
     if law_kind == "const":
-        target_call = e_call(op_id, [c_expr, x])
+        lhs_at_x0 = eval_expr_exact(e_call(op_id, [e_var("C0"), e_var("x")]), op_defs).subst_rat("x", RatFunc.var("x0"))
     elif law_kind == "id":
-        target_call = e_call(op_id, [x, x])
-    elif law_kind == "add":
-        target_call = e_call(op_id, [e_add(a_expr, b_expr), x])
-    elif law_kind == "sub":
-        target_call = e_call(op_id, [e_sub(a_expr, b_expr), x])
-    elif law_kind == "scale":
-        target_call = e_call(op_id, [e_mul(c_expr, a_expr), x])
-    elif law_kind == "mul":
-        target_call = e_call(op_id, [e_mul(a_expr, b_expr), x])
-    elif law_kind == "div":
-        target_call = e_call(op_id, [e_div(a_expr, b_expr), x])
-    elif law_kind == "chain":
-        # G(x) = G0 + LG*(x - x0) + RG*(x - x0)^2
-        # F(y) = F0 + LF*(y - G0) + RF*(y - G0)^2
-        g_expr = e_add(e_add(e_var("G0"), e_mul(e_var("LG"), dx)), e_mul(e_var("RG"), e_pow(dx, 2)))
-        dy = e_sub(g_expr, e_var("G0"))
-        comp_expr = e_add(e_add(e_var("F0"), e_mul(e_var("LF"), dy)), e_mul(e_var("RF"), e_pow(dy, 2)))
-        target_call = e_call(op_id, [comp_expr, x])
-    elif law_kind == "local_linear_approx":
-        # Verify op(A, x)|_{x=x0} == LA, i.e., A(x0 + h) - A(x0) = op(A, x0)*h + h^2*RA
-        target_call = e_call(op_id, [a_expr, x])
+        lhs_at_x0 = eval_expr_exact(e_call(op_id, [e_var("x"), e_var("x")]), op_defs).subst_rat("x", RatFunc.var("x0"))
+    elif law_kind in ("local_linear_approx", "add", "sub", "scale", "mul", "div", "chain"):
+        phi = _eval_formal_2jet_operator(op_def, op_defs)
+        a0, la, ra = RatFunc.var("A0"), RatFunc.var("LA"), RatFunc.var("RA")
+        b0, lb, rb = RatFunc.var("B0"), RatFunc.var("LB"), RatFunc.var("RB")
+        c0 = RatFunc.var("C0")
+        if law_kind == "local_linear_approx":
+            lhs_at_x0 = _subst_2jet_phi(phi, a0, la, ra)
+        elif law_kind == "add":
+            lhs_at_x0 = _subst_2jet_phi(phi, a0.add(b0), la.add(lb), ra.add(rb))
+        elif law_kind == "sub":
+            lhs_at_x0 = _subst_2jet_phi(phi, a0.sub(b0), la.sub(lb), ra.sub(rb))
+        elif law_kind == "scale":
+            lhs_at_x0 = _subst_2jet_phi(phi, c0.mul(a0), c0.mul(la), c0.mul(ra))
+        elif law_kind == "mul":
+            lhs_at_x0 = _subst_2jet_phi(
+                phi,
+                a0.mul(b0),
+                la.mul(b0).add(a0.mul(lb)),
+                ra.mul(b0).add(la.mul(lb)).add(a0.mul(rb)),
+            )
+        elif law_kind == "div":
+            b0_sq = b0.mul(b0)
+            b0_cu = b0_sq.mul(b0)
+            f0_div = a0.div(b0)
+            lf_div = la.mul(b0).sub(a0.mul(lb)).div(b0_sq)
+            rf_div = (
+                ra.mul(b0_sq)
+                .sub(la.mul(lb).mul(b0))
+                .sub(a0.mul(rb).mul(b0))
+                .add(a0.mul(lb).mul(lb))
+                .div(b0_cu)
+            )
+            lhs_at_x0 = _subst_2jet_phi(phi, f0_div, lf_div, rf_div)
+        else:  # "chain"
+            f0, lf, rf = RatFunc.var("F0"), RatFunc.var("LF"), RatFunc.var("RF")
+            lg, rg = RatFunc.var("LG"), RatFunc.var("RG")
+            lhs_at_x0 = _subst_2jet_phi(
+                phi,
+                f0,
+                lf.mul(lg),
+                lf.mul(rg).add(rf.mul(lg).mul(lg)),
+            )
     else:
         raise EpistemicSecurityError(f"unsupported law_kind: {law_kind!r}")
 
-    # Evaluate op(target, x) symbolically, then evaluate at x = x0
-    lhs_at_x = eval_expr_exact(target_call, op_defs)
-    lhs_at_x0 = lhs_at_x.subst_rat("x", RatFunc.var("x0"))
     rhs_rf = eval_expr_exact(claimed, op_defs)
     if not lhs_at_x0.equals(rhs_rf):
         raise EpistemicSecurityError(
@@ -1747,12 +2088,9 @@ def _verify_induction_power_step(
             f"product_lemma_id {prod_id!r} must contain a verified AFFINE_LAW_PROOF('mul') step for {op_id!r}"
         )
 
-    # Base case n = 1: verify op(A^1, x)|_{x=x0} == base_rhs == LA
-    x = e_var("x")
-    x0 = e_var("x0")
-    dx = e_sub(x, x0)
-    a_expr = e_add(e_add(e_var("A0"), e_mul(e_var("LA"), dx)), e_mul(e_var("RA"), e_pow(dx, 2)))
-    lhs_base = eval_expr_exact(e_call(op_id, [e_pow(a_expr, 1), x]), op_defs).subst_rat("x", RatFunc.var("x0"))
+    # Base case n = 1: certify universal 2-jet locality op(A, x)|_{x=x0} == base_rhs == LA for ALL regular Q(x)
+    phi = _eval_formal_2jet_operator(op_defs[op_id], op_defs)
+    lhs_base = _subst_2jet_phi(phi, RatFunc.var("A0"), RatFunc.var("LA"), RatFunc.var("RA"))
     rhs_base = eval_expr_exact(_deep_copy_json(step["base_rhs"]), op_defs)
     if not rhs_base.equals(RatFunc.var("LA")) or not lhs_base.equals(rhs_base):
         raise EpistemicSecurityError(f"INDUCTION_POWER_PROOF base case must equal LA: got {lhs_base} vs {rhs_base}")
@@ -2833,6 +3171,13 @@ def _verify_dual_extension_soundness_step(
     required_gens = {"const", "var", "add", "sub", "mul", "div", "pow"}
     if gens != required_gens:
         raise EpistemicSecurityError(f"DUAL_EXTENSION_SOUNDNESS must cover all 7 ring generators: {sorted(required_gens)}")
+
+    # Certify universal 2-jet locality of reference MACRO_SCHEMA (Phi_ref(F) == LF on ALL regular Q(x))
+    res_ref = _eval_formal_2jet_operator(op_defs[ref_id], op_defs)
+    if not res_ref.phi.equals(RatFunc.var(res_ref.v_lf)):
+        raise EpistemicSecurityError(
+            f"DUAL_EXTENSION_SOUNDNESS requires reference MACRO_SCHEMA to equal exact 1-jet slope, got {res_ref.phi}"
+        )
 
     x = e_var("x")
     x0 = e_var("x0")

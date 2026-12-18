@@ -52,6 +52,8 @@ def run_full_epistemic_suite(
     base_path: pathlib.Path,
     out_path: Optional[pathlib.Path] = None,
     budget_sweep: Sequence[int] = DEFAULT_BUDGET_SWEEP,
+    *,
+    ab_initio_contact: bool = False,
 ) -> Dict[str, Any]:
     """Run all 4 Milestones + the Crucial Experiment end-to-end with native binary sealing."""
     base_bytes = core.read_bounded_regular_file(pathlib.Path(base_path), core.MAX_FILE_BYTES)
@@ -65,7 +67,11 @@ def run_full_epistemic_suite(
     m2 = de.run_milestone2_missing_question()
 
     # ---- Phase 1 (Visible ONLY): Concept Discovery + Native Binary FREEZE ----
-    frozen_pkg = de.run_phase1_concept_discovery()
+    synth_res: Optional[de.ContactSynthesisResult] = None
+    if ab_initio_contact:
+        synth_res, frozen_pkg = de.run_ab_initio_concept_discovery()
+    else:
+        frozen_pkg = de.run_phase1_concept_discovery()
     frozen_ntkf_bytes = core.with_epistemic_payload(base_doc, frozen_pkg.records, edge_roles=edge_roles)
     frozen_ntkf_sha256 = hashlib.sha256(frozen_ntkf_bytes).hexdigest()
 
@@ -161,7 +167,7 @@ def run_full_epistemic_suite(
             mm_kb = mm.verify_epistemic()
             assert mm_kb.kb_sha256 == verified_doc.verified_kb.kb_sha256
 
-    return {
+    out_report: Dict[str, Any] = {
         "schema": "nagi-tkf-epistemic-experiment/v1",
         "milestone_1": {
             "verified": m1["verified"],
@@ -228,3 +234,14 @@ def run_full_epistemic_suite(
             "kb_sha256": verified_doc.verified_kb.kb_sha256,
         },
     }
+    if synth_res is not None:
+        out_report["stage1a_contact_synthesis"] = {
+            "tested_count": synth_res.tested_count,
+            "without_limit_count": synth_res.without_limit_count,
+            "surviving_without_limit": synth_res.surviving_without_limit,
+            "counts_by_filter": list(synth_res.counts_by_filter),
+            "survivor_count": len(synth_res.survivors),
+            "chosen_expression": synth_res.chosen.expression if synth_res.chosen else None,
+            "chosen_size": synth_res.chosen.size if synth_res.chosen else None,
+        }
+    return out_report

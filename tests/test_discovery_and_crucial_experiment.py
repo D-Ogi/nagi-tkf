@@ -42,6 +42,10 @@ class TestAntiCheatIsolation(unittest.TestCase):
                 "extract_higher_order_operator",
                 "discover_operator_laws",
                 "run_phase1_concept_discovery",
+                "algebraic_contact_linear_coeff",
+                "decode_contact_tree_to_expr",
+                "synthesize_operator_from_contact_spec",
+                "run_ab_initio_concept_discovery",
             ):
                 fn_src = ast.get_source_segment(src_text, node) or ""
                 lower = fn_src.lower()
@@ -207,6 +211,108 @@ class TestFourMilestonesAndCrucialExperiment(unittest.TestCase):
         self.assertEqual(core.encode_tkf(decoded), sealed)
         assert decoded.verified_kb is not None
         self.assertIn(conc_out.record.record_id, decoded.verified_kb.records)
+
+    def test_stage1a_contact_synthesis_ab_initio_and_100_holdout_identities(self) -> None:
+        """Stage 1A synthesizes the difference quotient from pure 2nd-order polynomial contact (zero templates)."""
+        import random
+
+        # 1. Generality check: on 1st-order evaluation targets P(a), synthesis recovers F(x) WITHOUT a limit!
+        eval_targets = []
+        for poly, pt in de.DEFAULT_CONTACT_SAMPLES:
+            val = sum(c * (pt ** i) for i, c in enumerate(poly))
+            eval_targets.append((poly, pt, val))
+        eval_synth = de.synthesize_operator_from_contact_spec(targets=eval_targets)
+        assert eval_synth.chosen is not None
+        self.assertFalse(eval_synth.chosen.uses_limit)
+        self.assertEqual(eval_synth.chosen.expression, "F(x)")
+
+        # 2. Ab-initio 2nd-order contact synthesis -> Phase 1B anti-unification + universal 2-jet laws
+        synth, ab_pkg = de.run_ab_initio_concept_discovery()
+        self.assertEqual(synth.tested_count, 851544)
+        self.assertEqual(synth.without_limit_count, 107928)
+        self.assertEqual(synth.surviving_without_limit, 0)
+        self.assertEqual(len(synth.survivors), 6)
+        assert synth.chosen is not None
+        self.assertTrue(synth.chosen.uses_limit)
+        self.assertEqual(synth.chosen.expression, "lim(h->0) ((F((x+h))-F(x))/h)")
+
+        # Exact bit-for-bit structural identity with the positive control operator and all 10 universal laws
+        control = de.run_phase1_concept_discovery()
+        self.assertEqual(ab_pkg.op_def.structural_sha256(), control.op_def.structural_sha256())
+        self.assertEqual(ab_pkg.op_def.op_id, "op:c_e401448e")
+        self.assertEqual(len(ab_pkg.discovered_law_kinds), 10)
+
+        # 3. 100 fresh holdout rational/polynomial exact identities (50 deg 5-10 polynomials + 50 rationals)
+        x = ek.e_var("x")
+
+        def _poly_expr(coeffs: list[int]) -> ek.Expr:
+            acc = ek.e_const(coeffs[0])
+            for i, c in enumerate(coeffs[1:], 1):
+                if c:
+                    acc = ek.e_add(acc, ek.e_mul(ek.e_const(c), ek.e_pow(x, i)))
+            return acc
+
+        def _ref_slope_poly(coeffs: list[int]) -> ek.Expr:
+            return _poly_expr([i * c for i, c in enumerate(coeffs) if i])
+
+        rng = random.Random(73129)
+        op_map = {ab_pkg.op_def.op_id: ab_pkg.op_def}
+        for i in range(100):
+            a_c = [rng.randint(-6, 6) for _ in range(5 + (i % 6))] + [rng.choice([-3, -2, -1, 1, 2, 3])]
+            f_expr, ref_expr = _poly_expr(a_c), _ref_slope_poly(a_c)
+            if i >= 50:
+                b_c = [rng.randint(-6, 6) for _ in range(1 + (i % 4))] + [rng.choice([-3, -2, -1, 1, 2, 3])]
+                g_expr, dg_expr = _poly_expr(b_c), _ref_slope_poly(b_c)
+                ref_expr = ek.e_div(
+                    ek.e_sub(ek.e_mul(ref_expr, g_expr), ek.e_mul(f_expr, dg_expr)),
+                    ek.e_pow(g_expr, 2),
+                )
+                f_expr = ek.e_div(f_expr, g_expr)
+            actual = ek.eval_expr_exact(ek.e_call(ab_pkg.op_def.op_id, [f_expr, x]), op_map)
+            self.assertTrue(actual.equals(ek.eval_expr_exact(ref_expr)), f"holdout {i} mismatch")
+
+    def test_six_point_and_centered_stencils_never_receive_universal_laws_in_phase1(self) -> None:
+        """Regression from external audit: non-local 6-point & centered stencils admit ONLY const/id."""
+        from fractions import Fraction
+
+        raw_curves = de.build_visible_raw_curves()
+
+        def _sym_diff(f: ek.Expr, v: str, d: Fraction) -> ek.Expr:
+            vx = ek.e_var(v)
+            return ek.e_sub(
+                ek.subst_expr(f, v, ek.e_add(vx, ek.e_const(d))),
+                ek.subst_expr(f, v, ek.e_sub(vx, ek.e_const(d))),
+            )
+
+        six_tasks = []
+        cen_tasks = []
+        for tid, fam, desc, curve, vname in raw_curves:
+            s_expr = ek.e_add(
+                ek.e_add(
+                    ek.e_mul(ek.e_const(Fraction(3, 4)), _sym_diff(curve, vname, Fraction(1))),
+                    ek.e_mul(ek.e_const(Fraction(-3, 20)), _sym_diff(curve, vname, Fraction(2))),
+                ),
+                ek.e_mul(ek.e_const(Fraction(1, 60)), _sym_diff(curve, vname, Fraction(3))),
+            )
+            six_tasks.append(de.VisibleTask(tid, fam, desc, s_expr, vname))
+            cen_tasks.append(de.VisibleTask(tid, fam, desc, _sym_diff(curve, vname, Fraction(1, 2)), vname))
+
+        six_pkg = de.run_phase1_concept_discovery(visible_tasks=six_tasks)
+        self.assertEqual(six_pkg.discovered_law_kinds, ("const", "id"))
+        cen_pkg = de.run_phase1_concept_discovery(visible_tasks=cen_tasks)
+        self.assertEqual(cen_pkg.discovered_law_kinds, ("const", "id"))
+
+        # Audit hardening: decode_contact_tree_to_expr rejects free-var capture, unbound 'h', malformed trees, and bools
+        tree_fwd = ("/", ("-", ("F", ("+", "x", "h")), ("F", "x")), "h")
+        with self.assertRaises(ek.EpistemicSecurityError):
+            de.decode_contact_tree_to_expr(tree_fwd, True, "x", ek.e_mul(ek.e_var("x"), ek.e_var("h")), limit_var="h")
+        with self.assertRaises(ek.EpistemicSecurityError):
+            de.decode_contact_tree_to_expr("h", False, "x", ek.e_var("x"))
+        for bad_tree in (123, (), ("F",), ("+", "x"), ("F", "x", "1")):
+            with self.assertRaises(ek.EpistemicSecurityError):
+                de.decode_contact_tree_to_expr(bad_tree, False, "x", ek.e_var("x"))
+        with self.assertRaises(ek.EpistemicSecurityError):
+            de._poly_monic_remainder((1, 2), (0, True))
 
 
 if __name__ == "__main__":

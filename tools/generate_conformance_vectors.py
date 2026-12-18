@@ -1213,6 +1213,174 @@ def generate_all(out_dir: pathlib.Path) -> dict:
         "Rehashed valid-Merkle exact-length 1-byte mutation in pinned BOOT payload",
     )
 
+    # 25. 6-point central finite-difference stencil falsely claiming AFFINE_LAW_PROOF(mul)
+    f_at = lambda shift: ek.e_subst(ek.e_hole(0), "__param_1", ek.e_add(ek.e_hole(1), shift))
+    f_sub = lambda shift: ek.e_subst(ek.e_hole(0), "__param_1", ek.e_sub(ek.e_hole(1), shift))
+    sym_diff = lambda j: ek.e_sub(f_at(ek.e_const(j)), f_sub(ek.e_const(j)))
+    six_pt_op = ek.OperatorDef(
+        op_id="op:six_pt_stencil",
+        kind="MACRO_SCHEMA",
+        params=("F", "v"),
+        body=ek.e_add(
+            ek.e_add(
+                ek.e_mul(ek.e_const(Fraction(3, 4)), sym_diff(1)),
+                ek.e_mul(ek.e_const(Fraction(-3, 20)), sym_diff(2)),
+            ),
+            ek.e_mul(ek.e_const(Fraction(1, 60)), sym_diff(3)),
+        ),
+    )
+    rec_six_op = ek.KnowledgeRecord(
+        record_id="opdef:six_pt_stencil",
+        kind="OPERATOR_DEF",
+        title="6-point central finite-difference stencil (exact deg <= 6, false at x^7)",
+        assumptions=(),
+        uses=(),
+        statement={"op_id": "op:six_pt_stencil"},
+        steps=(),
+        operator_def=six_pt_op,
+    )
+    mul_rhs = ek.e_add(ek.e_mul(ek.e_var("LA"), ek.e_var("B0")), ek.e_mul(ek.e_var("A0"), ek.e_var("LB")))
+    rec_six_mul = ek.KnowledgeRecord(
+        record_id="lem:six_pt_mul_forged",
+        kind="LEMMA",
+        title="Forged universal product law for non-local 6-point stencil",
+        assumptions=(),
+        uses=("opdef:six_pt_stencil",),
+        statement={"op_id": "op:six_pt_stencil", "law_kind": "mul", "rhs": mul_rhs},
+        steps=({"rule": "AFFINE_LAW_PROOF", "op_id": "op:six_pt_stencil", "law_kind": "mul", "claimed_rhs": mul_rhs},),
+    )
+    _record_invalid_ntkf(
+        "neg_25_six_point_stencil_mul.ntkf",
+        _craft_unverified_epistemic(raw_pos1, [rec_six_op, rec_six_mul]),
+        "Non-local 6-point central stencil claiming universal AFFINE_LAW_PROOF(mul)",
+    )
+
+    # 26. Centered finite difference F(x+1/2) - F(x-1/2) claiming local_linear_approx == LA
+    cen_op = ek.OperatorDef(
+        op_id="op:centered_half",
+        kind="MACRO_SCHEMA",
+        params=("F", "v"),
+        body=ek.e_sub(f_at(ek.e_const(Fraction(1, 2))), f_sub(ek.e_const(Fraction(1, 2)))),
+    )
+    rec_cen_op = ek.KnowledgeRecord(
+        record_id="opdef:centered_half",
+        kind="OPERATOR_DEF",
+        title="Centered finite difference step 1/2",
+        assumptions=(),
+        uses=(),
+        statement={"op_id": "op:centered_half"},
+        steps=(),
+        operator_def=cen_op,
+    )
+    rec_cen_approx = ek.KnowledgeRecord(
+        record_id="lem:centered_approx_forged",
+        kind="LEMMA",
+        title="Forged local_linear_approx for non-local centered difference",
+        assumptions=(),
+        uses=("opdef:centered_half",),
+        statement={"op_id": "op:centered_half", "law_kind": "local_linear_approx", "rhs": ek.e_var("LA")},
+        steps=(
+            {
+                "rule": "AFFINE_LAW_PROOF",
+                "op_id": "op:centered_half",
+                "law_kind": "local_linear_approx",
+                "claimed_rhs": ek.e_var("LA"),
+            },
+        ),
+    )
+    _record_invalid_ntkf(
+        "neg_26_centered_stencil_approx.ntkf",
+        _craft_unverified_epistemic(raw_pos1, [rec_cen_op, rec_cen_approx]),
+        "Non-local centered difference claiming universal AFFINE_LAW_PROOF(local_linear_approx)",
+    )
+
+    # 27. Hidden non-local pole inside limit: lim(h->0) ((F(x+h)-F(x))/h + h * F(x+1))
+    h_var = ek.e_var("h")
+    fwd_q = ek.e_div(ek.e_sub(f_at(h_var), ek.e_hole(0)), h_var)
+    hidden_pole_op = ek.OperatorDef(
+        op_id="op:hidden_pole_lim",
+        kind="MACRO_SCHEMA",
+        params=("F", "v"),
+        body=ek.e_lim("h", ek.e_const(0), ek.e_add(fwd_q, ek.e_mul(h_var, f_at(ek.e_const(1))))),
+    )
+    rec_hp_op = ek.KnowledgeRecord(
+        record_id="opdef:hidden_pole_lim",
+        kind="OPERATOR_DEF",
+        title="Limit operator smuggling non-local evaluation h * F(x + 1)",
+        assumptions=(),
+        uses=(),
+        statement={"op_id": "op:hidden_pole_lim"},
+        steps=(),
+        operator_def=hidden_pole_op,
+    )
+    rec_hp_approx = ek.KnowledgeRecord(
+        record_id="lem:hidden_pole_forged",
+        kind="LEMMA",
+        title="Forged local_linear_approx with hidden non-local shift F(x+1)",
+        assumptions=(),
+        uses=("opdef:hidden_pole_lim",),
+        statement={"op_id": "op:hidden_pole_lim", "law_kind": "local_linear_approx", "rhs": ek.e_var("LA")},
+        steps=(
+            {
+                "rule": "AFFINE_LAW_PROOF",
+                "op_id": "op:hidden_pole_lim",
+                "law_kind": "local_linear_approx",
+                "claimed_rhs": ek.e_var("LA"),
+            },
+        ),
+    )
+    _record_invalid_ntkf(
+        "neg_27_hidden_nonlocal_pole_lim.ntkf",
+        _craft_unverified_epistemic(raw_pos1, [rec_hp_op, rec_hp_approx]),
+        "Limit operator smuggling non-local shift h*F(x+1) in AFFINE_LAW_PROOF",
+    )
+
+    # 28. Jet-dependent denominator cancellation inside limit: lim(h->0) (fwd_q + h / (rem_probe - 5))
+    rem_probe = ek.e_div(
+        ek.e_sub(
+            ek.e_div(ek.e_sub(f_at(h_var), ek.e_hole(0)), h_var),
+            ek.e_div(ek.e_sub(f_at(ek.e_mul(ek.e_const(2), h_var)), ek.e_hole(0)), ek.e_mul(ek.e_const(2), h_var)),
+        ),
+        h_var,
+    )
+    rem_cancel_op = ek.OperatorDef(
+        op_id="op:rem_denom_cancel",
+        kind="MACRO_SCHEMA",
+        params=("F", "v"),
+        body=ek.e_lim("h", ek.e_const(0), ek.e_add(fwd_q, ek.e_div(h_var, ek.e_sub(rem_probe, ek.e_const(5))))),
+    )
+    rec_rc_op = ek.KnowledgeRecord(
+        record_id="opdef:rem_denom_cancel",
+        kind="OPERATOR_DEF",
+        title="Limit operator with function-jet denominator pole cancellation",
+        assumptions=(),
+        uses=(),
+        statement={"op_id": "op:rem_denom_cancel"},
+        steps=(),
+        operator_def=rem_cancel_op,
+    )
+    rec_rc_approx = ek.KnowledgeRecord(
+        record_id="lem:rem_denom_forged",
+        kind="LEMMA",
+        title="Forged local_linear_approx hiding a jet-dependent pole in denominator",
+        assumptions=(),
+        uses=("opdef:rem_denom_cancel",),
+        statement={"op_id": "op:rem_denom_cancel", "law_kind": "local_linear_approx", "rhs": ek.e_var("LA")},
+        steps=(
+            {
+                "rule": "AFFINE_LAW_PROOF",
+                "op_id": "op:rem_denom_cancel",
+                "law_kind": "local_linear_approx",
+                "claimed_rhs": ek.e_var("LA"),
+            },
+        ),
+    )
+    _record_invalid_ntkf(
+        "neg_28_rem_denom_cancellation.ntkf",
+        _craft_unverified_epistemic(raw_pos1, [rec_rc_op, rec_rc_approx]),
+        "Limit operator hiding function-jet pole in denominator of AFFINE_LAW_PROOF",
+    )
+
     # Record expected digests of the 3 bundled monographs in examples/
     for name in ("openai-sac-atg.ntkf", "nagi-npt-cqa.ntkf", "nagi-tkf-discoveries.ntkf"):
         p = REPO_ROOT / "examples" / name

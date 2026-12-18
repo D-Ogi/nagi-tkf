@@ -386,13 +386,35 @@ Every step dict MUST have exact key set listed below (unless optional keys are e
 1. **`LIMIT_EVAL`:** `{"rule", "lhs", "rhs"}` -> `eval_expr_exact(lhs, op_defs) == eval_expr_exact(rhs, op_defs)`.
 2. **`AFFINE_LAW_PROOF`:** `{"rule", "op_id", "law_kind", "claimed_rhs"}`.
    - `op_id` MUST be a 2-param `MACRO_SCHEMA`.
-   - Let `dx = x - x0`, `A = A0 + LA*dx + RA*dx^2`, `B = B0 + LB*dx + RB*dx^2`, `C = C0`, `G = G0 + LG*dx + RG*dx^2`, `dy = G - G0`, `F_comp = F0 + LF*dy + RF*dy^2`.
-   - Target call `call(op_id, [arg, x])` by `law_kind`:
-     - `"const"`: `C`; `"id"`: `x`; `"add"`: `A + B`; `"sub"`: `A - B`; `"scale"`: `C * A`; `"mul"`: `A * B`; `"div"`: `A / B`; `"chain"`: `F_comp`; `"local_linear_approx"`: `A`.
-   - Evaluate `eval_expr_exact(target_call, op_defs)`, substitute `x := x0`, and require equality with `eval_expr_exact(claimed_rhs, op_defs)`.
+   - `"const"`: evaluate `eval_expr_exact(call(op_id, [var("C0"), var("x")]), op_defs)|_{x:=x0}` directly and require equality with `eval_expr_exact(claimed_rhs, op_defs)`.
+   - `"id"`: evaluate `eval_expr_exact(call(op_id, [var("x"), var("x")]), op_defs)|_{x:=x0}` directly and require equality with `eval_expr_exact(claimed_rhs, op_defs)`.
+   - For all universal function-space laws (`law_kind in {"local_linear_approx", "add", "sub", "scale", "mul", "div", "chain"}`), the verifier MUST first certify universal 2-jet locality of `op_def` over ALL regular rational functions via the **Formal 2-Jet Evaluator (`_eval_formal_2jet_operator`)**:
+     - Collect all variable names (free and bound) and call targets across `op_def.body` and every registered `MACRO_SCHEMA` body in `op_defs` (plus `set(op_defs.keys())`). Choose the smallest integer `k >= 0` such that prefix `pfx = f"__j{k}_"` matches no collected variable prefix and `f"{pfx}F"` is not a collected call target. Define `x_sym = pfx + "x"`, `f_sym = pfx + "F"`, `v_x0 = pfx + "x0"`, `v_f0 = pfx + "F0"`, `v_lf = pfx + "LF"`, `v_rf = pfx + "RF"`, `rem_prefix = pfx + "rem_"`, `lim_prefix = pfx + "lim_"`. Call a variable a *jet variable* if it is in `{v_f0, v_lf, v_rf}` or starts with `rem_prefix`.
+     - Instantiate `root_expr = instantiate_holes(op_def.body, [call(f_sym, [var(x_sym)]), var(x_sym)])` and validate `root_expr` (`allow_holes=False`).
+     - Evaluate `root_expr` iteratively under the shared `MAX_OP_EXPAND_FUEL (64)` and `MAX_EVAL_NODES (16384)` budget, maintaining `delta_scopes = [[]]`, `denom_guards = [[]]`, `forbid_formal_f = 0`, and `rem_counter = 0` (`MAX_2JET_SITES = 10`):
+       - `const`: exact rational `RatFunc`.
+       - `var(v)`: `RatFunc.var(v_x0)` if `v == x_sym` else `RatFunc.var(v)`.
+       - `subst(body, v, repl)`: charge expansion, reduce syntactically via `subst_expr(body, v, repl)`, validate (`allow_holes=False`), evaluate reduced AST.
+       - `call(name, args)`: if `name == f_sym`: require `forbid_formal_f == 0` and `len(args) == 1`; evaluate `args[0]` with `forbid_formal_f += 1` (forbidding nested `F(F(...))`), require evaluated `arg_rf` to contain zero jet variables; compute `delta = arg_rf - var(v_x0)` and append `delta` to `delta_scopes[-1]`; if `delta == 0`, return `var(v_f0)`; else require `rem_counter < 10`, allocate fresh `rem_var = f"{rem_prefix}{rem_counter}"` (`rem_counter += 1`), and return `var(v_f0) + var(v_lf)*delta + var(v_rf)*delta^2 + var(rem_var)*delta^3`. If `name != f_sym`: `name` MUST be a registered `MACRO_SCHEMA` (calling an `ALGEBRA_EXTENSION` inside the 2-jet evaluator MUST fail closed); charge expansion and evaluate `expand_one_op_call`.
+       - `div(lhs, rhs)`: require `rhs.num != 0`; if `not rhs.num.is_const()`, append `rhs.num` to `denom_guards[-1]` BEFORE performing `lhs / rhs` (catching `0 / (jet-dependent)`).
+       - `pow(base, exp)`: if `exp < 0`, require `base.num != 0` and if `not base.num.is_const()`, append `base.num` to `denom_guards[-1]` BEFORE performing `base^exp`.
+       - `lim(v, target, body)`: evaluate `target` with `forbid_formal_f += 1` and require `target_rf` to contain zero jet variables; push fresh `[]` onto `delta_scopes` and `denom_guards`; evaluate `body`; pop `inner_deltas` and `inner_guards`. Define `_limit_lead_poly_2jet(g, v, target)`: if `v not in g.variables`, return `g`; else substitute `v := target + u` (`u` fresh `f"{lim_prefix}u"`, `f"{lim_prefix}u1"`, `f"{lim_prefix}u2"`, ...), require nonzero numerator, strip `u^{val_u(num)}`, evaluate at `u = 0`, require nonzero leading polynomial `g_lead`. Define `_eval_limit_2jet(rf, v, target)`: require `v` absent from `target` and `target` jet-free; require `_limit_lead_poly_2jet(rf.den, v, target)` to contain zero jet variables; substitute `v := target + u`; if shifted `num == 0`, return `0`; let `a = val_u(num)`, `b = val_u(den)`; require `a >= b`; compute `d0 = (den / u^b)|_{u=0}`, require `d0 != 0` AND `d0` contains zero jet variables (checked BEFORE returning `0` when `a > b`!); if `a > b` return `0`; else return `(num / u^a)|_{u=0} / d0`. Compute `lim_rf = _eval_limit_2jet(body_rf, v, target_rf)`; map every `d in inner_deltas` through `_eval_limit_2jet(d, v, target_rf)` into parent `delta_scopes[-1]`; map every `g in inner_guards` through `_limit_lead_poly_2jet(g, v, target_rf)` into parent `denom_guards[-1]` (dropping constants).
+     - Top-level finality checks on resulting `phi`:
+       1. Every `d in delta_scopes[0]` MUST satisfy `d == 0` (infinitesimal locality at `x0` - rejects every finite-difference stencil and hidden non-local pole).
+       2. Every `g in denom_guards[0]` MUST contain zero jet variables.
+       3. `phi` MUST contain zero `rem_prefix` variables, its variables MUST be a subset of `{v_x0, v_f0, v_lf, v_rf}`, and `phi.den` MUST contain zero jet variables.
+   - Substitute `(v_x0 := x0, v_f0 := f0_rf, v_lf := lf_rf, v_rf := rf_rf)` into certified `phi` according to `law_kind`:
+     - `"local_linear_approx"`: `(A0, LA, RA)`.
+     - `"add"`: `(A0 + B0, LA + LB, RA + RB)`.
+     - `"sub"`: `(A0 - B0, LA - LB, RA - RB)`.
+     - `"scale"`: `(C0 * A0, C0 * LA, C0 * RA)`.
+     - `"mul"`: `(A0 * B0, LA * B0 + A0 * LB, RA * B0 + LA * LB + A0 * RB)`.
+     - `"div"`: `(A0 / B0, (LA * B0 - A0 * LB) / B0^2, (RA * B0^2 - LA * LB * B0 - A0 * RB * B0 + A0 * LB^2) / B0^3)`.
+     - `"chain"`: `(F0, LF * LG, LF * RG + RF * LG^2)`.
+   - Require exact `RatFunc` equality with `eval_expr_exact(claimed_rhs, op_defs)`.
 3. **`INDUCTION_POWER_PROOF`:** `{"rule", "op_id", "product_lemma_id", "base_rhs", "step_lhs", "step_rhs"}`.
    - `product_lemma_id` MUST be in direct `uses_records`, with `kind in {"LEMMA", "THEOREM"}` (NEVER `OBLIGATION`, `DEFINITION`, or `AXIOM`), `statement.law_kind == "mul"`, `statement.op_id == op_id`, `eval_expr_exact(statement.rhs, op_defs) == LA*B0 + A0*LB`, AND `prod_rec.steps` MUST contain a verified `AFFINE_LAW_PROOF` step with `op_id == op_id`, `law_kind == "mul"`, and `eval_expr_exact(claimed_rhs, op_defs) == LA*B0 + A0*LB`.
-   - Base case: `eval_expr_exact(call(op_id, [A^1, x]), op_defs)|_{x:=x0} == eval_expr_exact(base_rhs, op_defs) == LA`.
+   - Base case: certify `phi = _eval_formal_2jet_operator(op_defs[op_id], op_defs)`, substitute `(v_x0 := x0, v_f0 := A0, v_lf := LA, v_rf := RA)`, and require equality with `eval_expr_exact(base_rhs, op_defs) == LA`.
    - Step: `eval(step_lhs) == LA*Ak + A0*k*Akm1*LA`, `eval(step_rhs) == (k + 1)*Ak*LA`, and both agree after substituting `Ak := A0 * Akm1`.
 4. **`APPLY_LEMMA`:** `{"rule", "lemma_id", "substitutions", "derived_lhs", "derived_rhs"}`.
    - `lemma_id` in direct `uses_records` with `kind in {"AXIOM", "LEMMA", "THEOREM"}` and `"lhs"`, `"rhs"` in `statement` (both MUST validate as `Expr` with `allow_holes=False`).
@@ -445,7 +467,8 @@ Every step dict MUST have exact key set listed below (unless optional keys are e
      - Require `actual_k_lb == koszul_lb_b`, `actual_ub_a == ub_a`, `actual_ext_lb == extended_lb_b`, and `koszul_lb_b <= ub_a < extended_lb_b`.
 10. **`DUAL_EXTENSION_SOUNDNESS`:** `{"rule", "extension_op_id", "reference_macro_op_id", "generators"}`.
     - `extension_op_id` (`ALGEBRA_EXTENSION`), `reference_macro_op_id` (`MACRO_SCHEMA`); `set(generators) == {"const", "var", "add", "sub", "mul", "div", "pow"}`.
-    - With `dx = x - x0`, `A = A0 + LA*dx + RA*dx^2`, `B = B0 + LB*dx + RB*dx^2`, verifies `eval(call(ext, [case, x]))|_{x:=x0} == eval(call(ref, [case, x]))|_{x:=x0}` on all 7 cases (`C0`, `x`, `A+B`, `A-B`, `A*B`, `A/B`, `A^3`).
+    - First certify universal 2-jet locality of `reference_macro_op_id` via `_eval_formal_2jet_operator(op_defs[reference_macro_op_id], op_defs)` and require `phi == var(v_lf)` identically.
+    - Then with `dx = x - x0`, `A = A0 + LA*dx + RA*dx^2`, `B = B0 + LB*dx + RB*dx^2`, verify `eval(call(ext, [case, x]))|_{x:=x0} == eval(call(ref, [case, x]))|_{x:=x0}` on all 7 cases (`C0`, `x`, `A+B`, `A-B`, `A*B`, `A/B`, `A^3`).
 11. **`TENSOR_NON_DEGEN_BRIDGE`:** required `{"rule", "src_tensor", "src_border_cp", "dst_tensor", "src_border_ub", "dst_border_lb"}`, optional `{"src_name", "dst_name"}` (when present, valid `_IDENT_RE` strings).
     - Equal order `3 <= order <= 6`, `dst_tensor` equidimensional `(D, ..., D)` with `D >= 2`.
     - Verifies `src_border_cp` contracts to `src_tensor` (`ub = len(terms) == src_border_ub`) and `(1,...,1)`-border apolarity on `dst_tensor` (`total constraint rows <= 2048`, `lb = D + 1 == dst_border_lb`) with `ub < lb`.

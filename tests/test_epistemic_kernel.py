@@ -878,6 +878,201 @@ class TestEpistemicKernelHostileSecurity(unittest.TestCase):
         with self.assertRaises(ek.EpistemicSecurityError):
             ek._assert_no_floats(10 ** 4300, "boundary_test")
 
+    def test_formal_2jet_rejects_six_point_stencil_centered_pade_and_pole_attacks(self) -> None:
+        """Soundness regression: non-local finite stencils and pole-cancellation tricks MUST be rejected."""
+        h = ek.e_var("h")
+        f_at = lambda shift: ek.e_subst(ek.e_hole(0), "__param_1", ek.e_add(ek.e_hole(1), shift))
+        f_sub = lambda shift: ek.e_subst(ek.e_hole(0), "__param_1", ek.e_sub(ek.e_hole(1), shift))
+        sym_diff = lambda j: ek.e_sub(f_at(ek.e_const(j)), f_sub(ek.e_const(j)))
+
+        # 1. 6-point central finite-difference stencil T(F) = 3/4 B1 - 3/20 B2 + 1/60 B3
+        # Exact on all polynomials of deg <= 6, FALSE on x^7 (T(x^7) = 7x^6 + 36 != 7x^6)!
+        six_pt_body = ek.e_add(
+            ek.e_add(
+                ek.e_mul(ek.e_const(Fraction(3, 4)), sym_diff(1)),
+                ek.e_mul(ek.e_const(Fraction(-3, 20)), sym_diff(2)),
+            ),
+            ek.e_mul(ek.e_const(Fraction(1, 60)), sym_diff(3)),
+        )
+        op_six = ek.OperatorDef(op_id="op:six_point", kind="MACRO_SCHEMA", params=("F", "v"), body=six_pt_body)
+        # Direct concrete laws const/id are genuinely true for op:six_point
+        ek._verify_affine_law_proof_step(
+            {"rule": "AFFINE_LAW_PROOF", "op_id": "op:six_point", "law_kind": "const", "claimed_rhs": ek.e_const(0)},
+            {"op:six_point": op_six},
+        )
+        ek._verify_affine_law_proof_step(
+            {"rule": "AFFINE_LAW_PROOF", "op_id": "op:six_point", "law_kind": "id", "claimed_rhs": ek.e_const(1)},
+            {"op:six_point": op_six},
+        )
+        # ALL 7 universal function-space laws MUST be rejected!
+        for lk, rhs in (
+            ("local_linear_approx", ek.e_var("LA")),
+            ("add", ek.e_add(ek.e_var("LA"), ek.e_var("LB"))),
+            ("sub", ek.e_sub(ek.e_var("LA"), ek.e_var("LB"))),
+            ("scale", ek.e_mul(ek.e_var("C0"), ek.e_var("LA"))),
+            ("mul", ek.e_add(ek.e_mul(ek.e_var("LA"), ek.e_var("B0")), ek.e_mul(ek.e_var("A0"), ek.e_var("LB")))),
+            ("div", ek.e_div(ek.e_sub(ek.e_mul(ek.e_var("LA"), ek.e_var("B0")), ek.e_mul(ek.e_var("A0"), ek.e_var("LB"))), ek.e_pow(ek.e_var("B0"), 2))),
+            ("chain", ek.e_mul(ek.e_var("LF"), ek.e_var("LG"))),
+        ):
+            with self.assertRaises(ek.EpistemicSecurityError, msg=f"six_point must fail {lk}"):
+                ek._verify_affine_law_proof_step(
+                    {"rule": "AFFINE_LAW_PROOF", "op_id": "op:six_point", "law_kind": lk, "claimed_rhs": rhs},
+                    {"op:six_point": op_six},
+                )
+
+        # DUAL_EXTENSION_SOUNDNESS with op:six_point MUST also fail!
+        op_dual = ek.OperatorDef(
+            op_id="op:dual_test",
+            kind="ALGEBRA_EXTENSION",
+            params=("F", "v"),
+            extension_spec={"extension_kind": "DUAL_RING_Q_EPS2"},
+        )
+        with self.assertRaises(ek.EpistemicSecurityError):
+            ek._verify_dual_extension_soundness_step(
+                {
+                    "rule": "DUAL_EXTENSION_SOUNDNESS",
+                    "extension_op_id": "op:dual_test",
+                    "reference_macro_op_id": "op:six_point",
+                    "generators": ["const", "var", "add", "sub", "mul", "div", "pow"],
+                },
+                {"op:dual_test": op_dual, "op:six_point": op_six},
+            )
+
+        # 2. Centered difference F(x+1/2) - F(x-1/2) (exact on deg <= 2, FALSE on x^3!)
+        centered_body = ek.e_sub(f_at(ek.e_const(Fraction(1, 2))), f_sub(ek.e_const(Fraction(1, 2))))
+        op_cen = ek.OperatorDef(op_id="op:centered", kind="MACRO_SCHEMA", params=("F", "v"), body=centered_body)
+        for lk, rhs in (
+            ("local_linear_approx", ek.e_var("LA")),
+            ("add", ek.e_add(ek.e_var("LA"), ek.e_var("LB"))),
+        ):
+            with self.assertRaises(ek.EpistemicSecurityError):
+                ek._verify_affine_law_proof_step(
+                    {"rule": "AFFINE_LAW_PROOF", "op_id": "op:centered", "law_kind": lk, "claimed_rhs": rhs},
+                    {"op:centered": op_cen},
+                )
+
+        # 3. Hidden non-local pole inside limit: lim(h->0) ((F(x+h)-F(x))/h + h * F(x+1))
+        fwd_q = ek.e_div(ek.e_sub(f_at(h), ek.e_hole(0)), h)
+        hidden_pole_body = ek.e_lim("h", ek.e_const(0), ek.e_add(fwd_q, ek.e_mul(h, f_at(ek.e_const(1)))))
+        op_hp = ek.OperatorDef(op_id="op:hidden_pole", kind="MACRO_SCHEMA", params=("F", "v"), body=hidden_pole_body)
+        with self.assertRaises(ek.EpistemicSecurityError):
+            ek._verify_affine_law_proof_step(
+                {"rule": "AFFINE_LAW_PROOF", "op_id": "op:hidden_pole", "law_kind": "local_linear_approx", "claimed_rhs": ek.e_var("LA")},
+                {"op:hidden_pole": op_hp},
+            )
+
+        # 4. Remainder-pole cancellation attack: lim(h->0) ((F(x+h)-F(x))/h + h / (rem_probe - 5))
+        rem_probe = ek.e_div(
+            ek.e_sub(
+                ek.e_div(ek.e_sub(f_at(h), ek.e_hole(0)), h),
+                ek.e_div(ek.e_sub(f_at(ek.e_mul(ek.e_const(2), h)), ek.e_hole(0)), ek.e_mul(ek.e_const(2), h)),
+            ),
+            h,
+        )
+        pole_cancel_body = ek.e_lim(
+            "h",
+            ek.e_const(0),
+            ek.e_add(fwd_q, ek.e_div(h, ek.e_sub(rem_probe, ek.e_const(5)))),
+        )
+        op_pc = ek.OperatorDef(op_id="op:pole_cancel", kind="MACRO_SCHEMA", params=("F", "v"), body=pole_cancel_body)
+        with self.assertRaises(ek.EpistemicSecurityError):
+            ek._verify_affine_law_proof_step(
+                {"rule": "AFFINE_LAW_PROOF", "op_id": "op:pole_cancel", "law_kind": "local_linear_approx", "claimed_rhs": ek.e_var("LA")},
+                {"op:pole_cancel": op_pc},
+            )
+
+        # 5. Zero-numerator pole erasure attack: lim(h->0) ((F(x+h)-F(x))/h + 0 / (rem_probe - 5))
+        zero_erasure_body = ek.e_lim(
+            "h",
+            ek.e_const(0),
+            ek.e_add(fwd_q, ek.e_div(ek.e_const(0), ek.e_sub(rem_probe, ek.e_const(5)))),
+        )
+        op_ze = ek.OperatorDef(op_id="op:zero_erase", kind="MACRO_SCHEMA", params=("F", "v"), body=zero_erasure_body)
+        with self.assertRaises(ek.EpistemicSecurityError):
+            ek._verify_affine_law_proof_step(
+                {"rule": "AFFINE_LAW_PROOF", "op_id": "op:zero_erase", "law_kind": "local_linear_approx", "claimed_rhs": ek.e_var("LA")},
+                {"op:zero_erase": op_ze},
+            )
+
+        # 6. Nested F(F(x)) and lim target depending on F(x) MUST be rejected
+        nested_f = ek.e_subst(ek.e_hole(0), "__param_1", ek.e_hole(0))
+        op_nf = ek.OperatorDef(op_id="op:nested_f", kind="MACRO_SCHEMA", params=("F", "v"), body=nested_f)
+        with self.assertRaises(ek.EpistemicSecurityError):
+            ek._eval_formal_2jet_operator(op_nf, {"op:nested_f": op_nf})
+
+        lim_tgt_f = ek.e_lim("h", ek.e_hole(0), ek.e_const(0))
+        op_ltf = ek.OperatorDef(op_id="op:lim_tgt_f", kind="MACRO_SCHEMA", params=("F", "v"), body=lim_tgt_f)
+        with self.assertRaises(ek.EpistemicSecurityError):
+            ek._eval_formal_2jet_operator(op_ltf, {"op:lim_tgt_f": op_ltf})
+
+    def test_formal_2jet_accepts_all_valid_local_limit_derivatives_and_curvature(self) -> None:
+        """Positive check: forward, backward, central, 4th-order, and lim(h->x) derivatives + F'' all pass."""
+        h = ek.e_var("h")
+        f_at = lambda arg: ek.e_subst(ek.e_hole(0), "__param_1", arg)
+        v = ek.e_hole(1)
+
+        valid_first_order = {
+            "op:fwd": ek.e_lim("h", ek.e_const(0), ek.e_div(ek.e_sub(f_at(ek.e_add(v, h)), ek.e_hole(0)), h)),
+            "op:bwd": ek.e_lim("h", ek.e_const(0), ek.e_div(ek.e_sub(ek.e_hole(0), f_at(ek.e_sub(v, h))), h)),
+            "op:cen": ek.e_lim(
+                "h",
+                ek.e_const(0),
+                ek.e_div(ek.e_sub(f_at(ek.e_add(v, h)), f_at(ek.e_sub(v, h))), ek.e_mul(ek.e_const(2), h)),
+            ),
+            "op:rich4": ek.e_lim(
+                "h",
+                ek.e_const(0),
+                ek.e_div(
+                    ek.e_add(
+                        ek.e_sub(
+                            ek.e_sub(
+                                ek.e_mul(ek.e_const(-1), f_at(ek.e_add(v, ek.e_mul(ek.e_const(2), h)))),
+                                ek.e_mul(ek.e_const(8), f_at(ek.e_sub(v, h))),
+                            ),
+                            ek.e_mul(ek.e_const(-8), f_at(ek.e_add(v, h))),
+                        ),
+                        f_at(ek.e_sub(v, ek.e_mul(ek.e_const(2), h))),
+                    ),
+                    ek.e_mul(ek.e_const(12), h),
+                ),
+            ),
+            "op:lim_to_x": ek.e_lim("h", v, ek.e_div(ek.e_sub(f_at(h), ek.e_hole(0)), ek.e_sub(h, v))),
+        }
+        mul_rhs = ek.e_add(ek.e_mul(ek.e_var("LA"), ek.e_var("B0")), ek.e_mul(ek.e_var("A0"), ek.e_var("LB")))
+        for oid, body in valid_first_order.items():
+            opd = ek.OperatorDef(op_id=oid, kind="MACRO_SCHEMA", params=("F", "v"), body=body)
+            ek._verify_affine_law_proof_step(
+                {"rule": "AFFINE_LAW_PROOF", "op_id": oid, "law_kind": "local_linear_approx", "claimed_rhs": ek.e_var("LA")},
+                {oid: opd},
+            )
+            ek._verify_affine_law_proof_step(
+                {"rule": "AFFINE_LAW_PROOF", "op_id": oid, "law_kind": "mul", "claimed_rhs": mul_rhs},
+                {oid: opd},
+            )
+
+        # Second-order central curvature lim(h->0) (F(v+h) - 2F(v) + F(v-h))/h^2 certifies 2*RA universally
+        curv_body = ek.e_lim(
+            "h",
+            ek.e_const(0),
+            ek.e_div(
+                ek.e_add(
+                    ek.e_sub(f_at(ek.e_add(v, h)), ek.e_mul(ek.e_const(2), ek.e_hole(0))),
+                    f_at(ek.e_sub(v, h)),
+                ),
+                ek.e_pow(h, 2),
+            ),
+        )
+        op_curv = ek.OperatorDef(op_id="op:curv2", kind="MACRO_SCHEMA", params=("F", "v"), body=curv_body)
+        ek._verify_affine_law_proof_step(
+            {
+                "rule": "AFFINE_LAW_PROOF",
+                "op_id": "op:curv2",
+                "law_kind": "local_linear_approx",
+                "claimed_rhs": ek.e_mul(ek.e_const(2), ek.e_var("RA")),
+            },
+            {"op:curv2": op_curv},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
