@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod bigint;
+mod compact;
 mod json;
 mod kernel;
 mod poly;
@@ -13,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use bigint::BigInt;
+use compact::verify_ntkc_file;
 use json::{encode_canonical_json, parse_json, JsonValue};
 use sha256::{sha256, to_hex};
 use wire::{
@@ -389,6 +391,7 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  nagi-tkf-verifier [--] <path.ntkf>");
     eprintln!("  nagi-tkf-verifier --pack [--] <path.ntkp>");
+    eprintln!("  nagi-tkf-verifier --compact --allow-compressed [--max-decoded-bytes N] [--] <path.ntkc>");
     eprintln!("  nagi-tkf-verifier --conformance [--] <conformance/manifest.json>");
 }
 
@@ -447,8 +450,112 @@ fn run_verify_pack(path: &str) -> ExitCode {
     }
 }
 
+fn run_verify_compact(path: &str, allow_compressed: bool, max_decoded_bytes: usize) -> ExitCode {
+    match verify_ntkc_file(Path::new(path), allow_compressed, max_decoded_bytes) {
+        Ok(s) => {
+            let mut m = BTreeMap::new();
+            m.insert("status".to_string(), JsonValue::Str("ok".to_string()));
+            m.insert("format".to_string(), JsonValue::Str("NTKC-v1".to_string()));
+            m.insert("payload_kind".to_string(), JsonValue::Str(s.payload_kind.to_string()));
+            m.insert("codec".to_string(), JsonValue::Str(s.codec.to_string()));
+            m.insert("decoded_bytes".to_string(), JsonValue::Int(BigInt::from_usize(s.decoded_bytes)));
+            m.insert("encoded_bytes".to_string(), JsonValue::Int(BigInt::from_usize(s.encoded_bytes)));
+            m.insert("micro_boot".to_string(), JsonValue::Str(s.micro_boot));
+            m.insert("content_sha256".to_string(), JsonValue::Str(s.content_sha256));
+            m.insert("file_sha256".to_string(), JsonValue::Str(s.file_sha256));
+            if let Some(name) = s.tensor_name {
+                m.insert("tensor_name".to_string(), JsonValue::Str(name));
+            }
+            if let Some(rows) = s.tensor_rows {
+                m.insert("tensor_rows".to_string(), JsonValue::Int(BigInt::from_usize(rows as usize)));
+            }
+            if let Some(cols) = s.tensor_cols {
+                m.insert("tensor_cols".to_string(), JsonValue::Int(BigInt::from_usize(cols as usize)));
+            }
+            if let Some(rank) = s.tensor_rank {
+                m.insert("tensor_rank".to_string(), JsonValue::Int(BigInt::from_usize(rank as usize)));
+            }
+            if let Some(sha) = s.safetensors_sha256 {
+                m.insert("safetensors_sha256".to_string(), JsonValue::Str(sha));
+            }
+            print_canonical_json(&JsonValue::Object(m))
+        }
+        Err(e) => {
+            eprintln!("ERROR: {}", e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse_compact_cli(args: &[String]) -> Result<(String, bool, usize), String> {
+    let mut is_compact = false;
+    let mut allow_compressed = false;
+    let mut max_decoded_bytes = MAX_FILE_BYTES;
+    let mut path: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--compact" => {
+                is_compact = true;
+                i += 1;
+            }
+            "--allow-compressed" => {
+                allow_compressed = true;
+                i += 1;
+            }
+            "--max-decoded-bytes" => {
+                let val_str = args
+                    .get(i + 1)
+                    .ok_or("missing integer argument for --max-decoded-bytes")?;
+                max_decoded_bytes = val_str
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-decoded-bytes value: {}", val_str))?;
+                i += 2;
+            }
+            "--" => {
+                if path.is_some() {
+                    return Err("multiple paths specified".to_string());
+                }
+                let p = args.get(i + 1).ok_or("missing path after --")?;
+                if i + 2 != args.len() {
+                    return Err("unexpected extra arguments after path".to_string());
+                }
+                path = Some(p.clone());
+                break;
+            }
+            other if !other.starts_with("--") => {
+                if path.is_some() {
+                    return Err("multiple paths specified".to_string());
+                }
+                path = Some(other.to_string());
+                i += 1;
+            }
+            other => return Err(format!("unknown flag {}", other)),
+        }
+    }
+    if !is_compact {
+        return Err("missing --compact flag".to_string());
+    }
+    let p = path.ok_or("missing <path.ntkc>")?;
+    Ok((p, allow_compressed, max_decoded_bytes))
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--compact" || a == "--allow-compressed" || a == "--max-decoded-bytes")
+    {
+        return match parse_compact_cli(&args) {
+            Ok((p, allow, max_b)) => run_verify_compact(&p, allow, max_b),
+            Err(e) => {
+                eprintln!("ERROR: {}", e);
+                print_usage();
+                ExitCode::FAILURE
+            }
+        };
+    }
     match args.as_slice() {
         [path] if !path.starts_with("--") => run_verify_ntkf(path),
         [sep, path] if sep == "--" => run_verify_ntkf(path),
@@ -534,5 +641,23 @@ mod tests {
         assert!(parse_manifest_doc_merkles(&bad_merkles).is_err());
         let ok_merkles = parse_json(br#"{"doc_merkles":["aa","bb"]}"#).unwrap();
         assert_eq!(parse_manifest_doc_merkles(&ok_merkles).unwrap(), vec!["aa", "bb"]);
+    }
+
+    #[test]
+    fn compact_cli_flags_parse_cleanly() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let (p, allow, max_b) = parse_compact_cli(&s(&["--compact", "--", "a.ntkc"])).unwrap();
+        assert_eq!((p.as_str(), allow, max_b), ("a.ntkc", false, MAX_FILE_BYTES));
+        let (p2, allow2, max_b2) = parse_compact_cli(&s(&[
+            "--allow-compressed",
+            "--compact",
+            "--max-decoded-bytes",
+            "4096",
+            "b.ntkc",
+        ]))
+        .unwrap();
+        assert_eq!((p2.as_str(), allow2, max_b2), ("b.ntkc", true, 4096));
+        assert!(parse_compact_cli(&s(&["--compact", "--max-decoded-bytes", "bad", "c.ntkc"])).is_err());
+        assert!(parse_compact_cli(&s(&["--compact", "--allow-compressed", "a.ntkc", "--", "b.ntkc"])).is_err());
     }
 }

@@ -28,6 +28,7 @@ from .core import (
 from . import (
     algebra,
     algebra_bridge,
+    compact,
     crucial_experiment,
     discovery_engine,
     epistemic_kernel,
@@ -51,6 +52,7 @@ from .pack import MmapPack, pack_documents
 __all__ = [
     "algebra",
     "algebra_bridge",
+    "compact",
     "crucial_experiment",
     "discovery_engine",
     "epistemic_kernel",

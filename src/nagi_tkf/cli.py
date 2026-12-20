@@ -863,10 +863,11 @@ def main(argv: Optional[List[str]] = None) -> None:
     p.add_argument("--out", default=None)
     p.set_defaults(func=cmd_epistemic_experiment)
 
-    from . import expl_cli, gain_cli
+    from . import compact_cli, expl_cli, gain_cli
 
     gain_cli.add_commands(sub)
     expl_cli.add_commands(sub)
+    compact_cli.add_commands(sub)
 
     ns = ap.parse_args(argv)
     try:

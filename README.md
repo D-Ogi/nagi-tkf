@@ -3,7 +3,7 @@
 `NAGI-TKF` (Nagi Tensor-Knowledge Format) is an AI-native, zero-copy `mmap`, zero-trust binary tensor-hypergraph and proof-carrying knowledge container. It replaces human-facing prose documents (PDF, Markdown, LaTeX, HTML) with 20 uncompressed, 64-byte aligned binary sections (`BOOT..CERT`) encoding a 0-entropy pinned Page-0 format descriptor (`BOOT`), sparse graphs, exact math ASTs, typed propositions, NPT-CQA INT8 spectral manifolds, typed L2 edge roles (`EROL`), knowledge objects (`KOBJ`), declarative operators (`OPDF`), and independently verifiable step-by-step proofs (`CERT`).
 
 - **Zero executable surface and 0-entropy pinned Page-0 `BOOT`:** no scripts, macros, reflection, XML/YAML, symlinks, or host paths; pure Python stdlib reference implementation (zero third-party runtime dependencies). Optional self-description lives strictly in `section[0]` (`BOOT`, offset `1216`, `0 B` omitted or exact `2,877 B` pinned [schema/nagi-tkf-v1-rc1.boot.json](schema/nagi-tkf-v1-rc1.boot.json) fitting with Header + TOC inside OS Page 0 `[0..4096)`), carrying 0 bits of attacker-controlled prompt-injection entropy.
-- **Zero compression (1.0x):** no decompression bombs; compactness comes from omitting raw prose in the default `SEMANTIC_TENSOR` profile and exact dynamic $k$-bit packing on cold streams.
+- **Zero compression (1.0x) by default:** no decompression bombs in baseline `.ntkf`/`.ntkp`; compactness comes from omitting raw prose in the default `SEMANTIC_TENSOR` profile and exact dynamic $k$-bit packing on cold streams (optional minimal-boot `NTKC v1` compressed transport `.ntkc` is strictly opt-in behind `--allow-compressed`).
 - **Verify-before-parse and Lazy Verify-on-Touch:** 80-byte Merkle-authenticated header + 20-section TOC (`1,200 B`, fitting in OS Page 0 together with `BOOT`) + per-section SHA-256 + strict 64-byte zero-fill alignment; `MmapTKF` verifies only touched sections.
 - **Self-extending epistemic kernel and clean-room Rust verifier:** domain-agnostic, zero-float, zero-solver proof checker (`src/nagi_tkf/epistemic_kernel.py`, zero `tensor_*.py` imports) recording assumptions, acyclic `uses` DAGs, declarative `OPDF` operators, and conclusion-bound proof steps across all 13 `STEP_RULE_LIST` rules replayed from scratch on every decode, cross-verified against an independent pure-`std` Rust verifier ([verifier-rs/](verifier-rs/), `#![forbid(unsafe_code)]`, zero external crates) built strictly from [SPEC-NAGI-TKF-v1.md](SPEC-NAGI-TKF-v1.md) and validated on the frozen [conformance/](conformance/) suite.
 - **Zero-copy `mmap` and `.ntkp` packs:** 64B-aligned SoA arrays map directly to `memoryview` / `np.frombuffer` / GPU SSBOs with 0 bytes copied; `.ntkp` packs documents on 4 KiB OS page boundaries for multi-process page sharing.
@@ -28,13 +28,14 @@ License: PolyForm Noncommercial License 1.0.0 ([LICENSE.md](LICENSE.md)). Formal
 
 ## Bundled Self-Verifying Example Containers (`examples/`)
 
-Every file in `examples/` is a native 20-section `NAGI-TKF v1-rc1` (`SEMANTIC_TENSOR`, with pinned Page-0 `BOOT` embedded) binary verified bit-exact by `python tkf.py verify` and `nagi-tkf-verifier`:
+Every `.ntkf` file in `examples/` is a native 20-section `NAGI-TKF v1-rc1` (`SEMANTIC_TENSOR`, with pinned Page-0 `BOOT` embedded) binary verified bit-exact by `python tkf.py verify` and `nagi-tkf-verifier`; opt-in `.ntkc` compact transport examples require explicit `--allow-compressed` in `python tkf.py compact verify` and `nagi-tkf-verifier --compact --allow-compressed`:
 
 | File | Size | Nodes / Edges | Epistemic Payload (`KOBJ` / `OPDF` / `CERT`) | Contents |
 |---|---:|---:|---:|---|
 | [examples/openai-sac-atg.ntkf](examples/openai-sac-atg.ntkf) | `575,436 B` | `865` / `2,573` | `2` / `0` / `1` | OpenAI 12,282-line adelic tensor geometry monograph (`100.0%` coverage, `0` unresolved refs, `EROL` roles; Apache-2.0, see [THIRD-PARTY.md](THIRD-PARTY.md)) |
 | [examples/nagi-npt-cqa.ntkf](examples/nagi-npt-cqa.ntkf) | `112,863 B` | `77` / `184` | `2` / `0` / `1` | NPT-CQA non-power-of-two conflict-free quantization paper (`100.0%` coverage, `EROL` roles) |
 | [examples/nagi-tkf-discoveries.ntkf](examples/nagi-tkf-discoveries.ntkf) | `300,350 B` | `66` / `165` | `90` / `3` / `123` | Full Theorems A-Z compendium (`docs/NAGI-TKF-COMPENDIUM.tex` + `docs/EPISTEMIC-DISCOVERY-REPORT.md`), all 4 epistemic milestones, declarative operators, Crucial Derivative Experiment, `FINITE_HITTING_SET_CERT` proof repair, and Theorem A3 algebraic core verification |
+| [examples/mistral-422b-rank1-q4-patch.ntkc](examples/mistral-422b-rank1-q4-patch.ntkc) | `2,602 B` | `5,632 x 1,536` | opt-in `NTKC-v1` (`RANS_O0`, `--allow-compressed`) | Lossless bit-exact rank-1 Q4 SVD weight patch (`layers.42.routed_expert_up_proj`, Mistral 422B local test fix): `12 B` minimal micro-boot (`NTKC1:Q4SVD`) + 12-bit Order-0 rANS (`215 B` smaller than `2,817 B` QR v40 `zlib`, `13.75x` smaller than `35,774 B` QR PNG, bit-exact SafeTensors round-trip) |
 
 ---
 
@@ -97,4 +98,5 @@ python tkf.py l4-discover
 python tkf.py epistemic-experiment --base examples/nagi-tkf-discoveries.ntkf
 python tkf.py gain catalog examples/openai-sac-atg.ntkf examples/nagi-npt-cqa.ntkf --limit 10
 python tkf.py expl plan examples/nagi-npt-cqa.ntkf --past DDMDPDDD --horizon 12 --salt 217
+python tkf.py compact verify examples/mistral-422b-rank1-q4-patch.ntkc --allow-compressed
 ```

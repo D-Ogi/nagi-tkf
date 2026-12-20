@@ -515,3 +515,33 @@ All scalar/array comparisons in Section 6.6 MUST be strictly type-safe (`bool` N
   - `(doc_id: u64 == i, offset_4k: u64, byte_len: u64, doc_merkle_sha256: u8[32], reserved: u8[8] = 0)`.
 - **4 KiB Page Alignment and Zero-Fill:**
   - `offset_4k == align_up(prev_end, 4096)` (`prev_end = 80 + catalog_bytes` for `doc_id == 0`), `80 <= byte_len <= MAX_FILE_BYTES`, every byte in `[prev_end, offset_4k)` MUST be `0x00`, final `offset_4k + byte_len == total_bytes`, and each document's header `root_merkle_sha256` MUST equal `catalog[doc_id].doc_merkle_sha256`.
+
+---
+
+## 8. Opt-In Compact Transport Profile (`.ntkc`, `NTKC v1`)
+
+Baseline `NAGI-TKF v1-rc1` (`.ntkf` / `.ntkp`) remains strictly uncompressed (`1.0x`), 64B-aligned, zero-copy `mmap`, and zero-trust by default. When a producer explicitly trades zero-copy `mmap` and uncompressed parsing for minimal boot overhead and maximum lossless compression (for example QR-code or bandwidth-constrained transport of quantized tensor patches or wrapped `.ntkf` containers), the opt-in `NTKC v1` envelope may be used.
+
+- **Mandatory Opt-In Gate (Fail-Closed Default):** Every verifier and decoder MUST refuse `NTKC` files unless the caller explicitly enables compressed mode (`--allow-compressed` / `allow_compressed=True`) and provides a bounded `max_decoded_bytes` cap (`1 <= max_decoded_bytes <= MAX_FILE_BYTES`). Raw input length MUST also satisfy `len(file) <= MAX_FILE_BYTES`.
+- **Fixed Micro-Header (48 bytes, `<4sBBBBII32s`):**
+  - `magic: u8[4] = b"NTKC"` (`0..4`)
+  - `version: u8 = 1` (`4`)
+  - `payload_kind: u8` (`5`): `0 = TKF_CONTAINER`, `1 = RANK_FACTOR_Q4`
+  - `codec_id: u8` (`6`): `0 = RAW`, `1 = RANS_O0`, `2 = ZLIB_DEFLATE` (`RANK_FACTOR_Q4` admits `{0, 1}` only; `ZLIB_DEFLATE` is valid only for `TKF_CONTAINER` under a single complete RFC 1950 + RFC 1951 stream with zero trailing bytes and `decoded_bytes` bomb cap; the pure-`std` zero-dependency Rust verifier implements `RAW` and `RANS_O0` natively and refuses `ZLIB_DEFLATE`, while the Python reference verifier supports all three; CLI wrapping of `.ntkf` defaults to `RANS_O0` for cross-verifier parity)
+  - `flags: u8` (`7`): bit `0` (`0x01`) = `HAS_MICRO_BOOT`; bits `1..7` MUST be `0`
+  - `decoded_bytes: u32` (`8..12`): exact canonical uncompressed payload size (`1 <= decoded_bytes <= max_decoded_bytes`)
+  - `encoded_bytes: u32` (`12..16`): exact byte length of the encoded body
+  - `content_sha256: u8[32]` (`16..48`): `SHA-256(header[0..16] || micro_boot_section || decoded_payload)` (authenticates canonical decoded content; `file_sha256 = SHA-256(raw_file)` pins exact compressed wire bytes)
+- **Optional Minimal Micro-Boot (`micro_boot_section`):**
+  - When `flags & 0x01`: `<B` `boot_len` (`1 <= boot_len <= 128`) followed by `boot_len` printable ASCII bytes (`0x20..0x7E`); total `1 + boot_len` bytes.
+  - When `(flags & 0x01) == 0`: `0` bytes (absolute minimum overhead = `48` bytes).
+  - Exact file length invariant: `48 + len(micro_boot_section) + encoded_bytes == len(file)`.
+- **Deterministic 12-Bit Order-0 rANS (`CODEC_RANS_O0`, `M = 4096`, `L = 1 << 23`):**
+  - Alphabet size `A in {16, 256}`; bitmask of length `A / 8` little-endian bytes (`mask != 0`) marking the `k >= 1` active symbols in ascending symbol order.
+  - Packed frequency table for the first `k - 1` active symbols as `12`-bit little-endian integers in `ceil(12 * (k - 1) / 8)` bytes; any unused high bits in the final byte MUST be `0`; each stored frequency `f_i` MUST satisfy `f_i >= 1` and `sum(f_0..f_{k-2}) < 4096`, with `f_{k-1} = 4096 - sum`.
+  - Bitstream bytes followed by little-endian `u32` initial state `x` strictly in `[L, L << 8)` (`0x0080_0000 <= x < 0x8000_0000`). Decoding emits `n_syms` symbols via `slot = x & 4095`, `s = slot2sym[slot]`, `x = freq[s] * (x >> 12) + slot - cum[s]`, renormalizing while `x < L` by reading preceding bytes backwards (`x = (x << 8) | stream[--pos]`). Canonical termination MUST satisfy `pos == 0 && x == L`, and every active bitmask symbol MUST appear at least once in the decoded stream (no phantom active symbols).
+- **Canonical `RANK_FACTOR_Q4` Payload (`payload_kind == 1`):**
+  - Represents a lossless Q4 rank-`r` SVD factorized tensor delta `W ~= sum_k sigma_k * (u_k * s_u_k) (x) (v_k * s_v_k)`.
+  - Canonical decoded layout (hashed in `content_sha256`): `<B` `name_len` (`1..128`) + ASCII `name` (`\A[A-Za-z0-9._:/-]+\Z`, no `..`, no `::`, no trailing `:`) + `<IIHBB` `(rows, cols, rank, qbits=4, zero_point in 0..15)` + `f32[3*rank]` finite non-negative non-`-0.0` little-endian `scales` (`[s_u..., s_v..., sigma...]`) + `u_packed[(rows*rank)/2]` + `v_packed[(cols*rank)/2]` (lo nibble first, hi nibble second; `rows*rank` and `cols*rank` MUST be even; `1 <= rows, cols <= 65536`, `1 <= rank <= 64`).
+  - Under `CODEC_RANS_O0`, the encoded body stores `<B` `name_len` + `name` + `<IIHBB` + `scales_raw` + `<I` `u_rans_len` + `u_rans` (16-symbol rANS over `rows * rank` nibbles) + `v_rans` (16-symbol rANS over `cols * rank` nibbles). Decoders MUST verify that the implied canonical decoded length `1 + name_len + 12 + 12*rank + (rows*rank)/2 + (cols*rank)/2 == decoded_bytes` BEFORE invoking `rans_o0_decode` (pre-decode bomb guard).
+  - Canonical SafeTensors export emits `<Q` header length + 8-byte space-padded compact JSON for `<name>::scales` (`F32`), `<name>::u_q4` (`U8`), `<name>::v_q4` (`U8`) + `scales_raw || u_packed || v_packed`, yielding a bit-exact SafeTensors round-trip. Because raw SafeTensors payloads do not include a separate zero-point tensor, `zero_point` is carried out-of-band on SafeTensors import (default `8`).
