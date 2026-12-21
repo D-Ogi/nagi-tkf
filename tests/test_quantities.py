@@ -72,9 +72,16 @@ class QuantitiesTests(unittest.TestCase):
         self.assertEqual(qmod.parse_exact_rational(Fraction(5, 4)), Fraction(5, 4))
 
         self.assertEqual(qmod.format_exact_quantity(Fraction(42, 1)), "42")
+        self.assertEqual(qmod.format_exact_quantity(Fraction(0, 1)), "0")
+        self.assertEqual(qmod.format_exact_quantity(qmod.parse_exact_rational("-0.0")), "0")
         self.assertEqual(qmod.format_exact_quantity(Fraction(1863, 25)), "74.52")
         self.assertEqual(qmod.format_exact_quantity(Fraction(-1, 8)), "-0.125")
         self.assertEqual(qmod.format_exact_quantity(Fraction(1, 3)), "1/3")
+        # Bounded decimal places and huge bit-length fallback never trigger 5**N / 4300-digit crash.
+        self.assertEqual(qmod.format_exact_quantity(Fraction(1, 1 << 4095)), f"1/{1 << 4095}")
+        self.assertEqual(qmod.format_exact_quantity(Fraction(1, 1 << 6200)), f"1/{1 << 6200}")
+        huge_frac = qmod.format_exact_quantity(Fraction(1, 1 << 20000))
+        self.assertTrue(huge_frac.startswith("1/0x"))
         self.assertEqual(qmod.rational_to_wire(Fraction(7452, 100)), {"num": 1863, "den": 25})
 
     def test_parse_exact_rational_rejects_floats_bools_overflow_and_malformed(self):
@@ -98,6 +105,11 @@ class QuantitiesTests(unittest.TestCase):
             {"num": True, "den": 1},
             {"num": 1.0, "den": 1},
             {"num": 1, "den": 2, "extra": 3},
+            {"num": 1 << 50000, "den": 1 << 50000},
+            "\u0661\u0662.\u0665",
+            "\u0661/1\u0660",
+            " 74.52",
+            "74.52\n",
             1 << (ek.MAX_RATIONAL_BITS + 1),
             None,
             [1, 2],
@@ -160,6 +172,94 @@ class QuantitiesTests(unittest.TestCase):
         # Bidi control chars rejected via tc.validate_symbol_text
         with self.assertRaises(ValueError):
             qmod.QuantityRecord.from_raw({**base, "subject": "evil\u202ename"})
+        # Reserved 'op' key in conditions rejected (prevents Expr AST hijacking in Python & Rust).
+        with self.assertRaisesRegex(ValueError, "reserved"):
+            qmod.QuantityRecord.from_raw({**base, "conditions": {"op": "add"}})
+        with self.assertRaisesRegex(ValueError, "reserved"):
+            qmod.QuantityRecord.from_raw({**base, "conditions": {"op": "var", "name": "x"}})
+        # Oversized condition integer rejected in _parse_conditions.
+        with self.assertRaisesRegex(ValueError, "MAX_RATIONAL_BITS"):
+            qmod.QuantityRecord.from_raw({**base, "conditions": {"n": 1 << 20000}})
+        # Empty / invalid group_id rejected in build_quantity_kobj.
+        with self.assertRaisesRegex(ValueError, "group_id"):
+            qmod.build_quantity_kobj("", "empty", [])
+        with self.assertRaisesRegex(ValueError, "group_id"):
+            qmod.build_quantity_kobj("bad group", "bad", [])
+
+    def test_extreme_4096bit_quantities_query_and_unit_case_sensitivity(self):
+        # Two valid <=4096-bit records whose spread/delta/ratio exceed 4096 bits must still query cleanly.
+        r_hi = qmod.QuantityRecord.from_raw(
+            {
+                "id": "ext#0",
+                "node": "fact:M1",
+                "subject": "MaxBound",
+                "metric": "energy",
+                "value": (1 << 4096) - 1,
+                "unit": "mW",
+                "baseline": {"subject": "Tiny", "value": {"num": -1, "den": 1 << 4095}},
+            }
+        )
+        r_lo = qmod.QuantityRecord.from_raw(
+            {
+                "id": "ext#1",
+                "node": "fact:M1",
+                "subject": "MinBound",
+                "metric": "energy",
+                "value": {"num": -1, "den": 1 << 4095},
+                "unit": "mW",
+                "baseline": {"subject": "ZeroBase", "value": 0},
+            }
+        )
+        r_mw = qmod.QuantityRecord.from_raw(
+            {
+                "id": "ext#2",
+                "node": "fact:M1",
+                "subject": "Megawatt",
+                "metric": "energy",
+                "value": 5,
+                "unit": "MW",
+            }
+        )
+        doc = _make_doc_with_quantities([r_hi, r_lo, r_mw], group="extreme")
+
+        # Case-sensitive SI unit matching: mW must NOT match MW.
+        q_milli = qmod.query_quantities(doc, unit="mW", limit=0)
+        self.assertEqual(q_milli["matched"], 2)
+        self.assertEqual(q_milli["shown"], 2)
+        self.assertFalse(q_milli["truncated"])
+        self.assertIn("unit_summary", q_milli)
+        self.assertEqual(q_milli["unit_summary"]["unit"], "mW")
+        # Baseline == 0 omits ratio_rational and delta_pct cleanly.
+        lo_rec = next(r for r in q_milli["records"] if r["id"] == "ext#1")
+        self.assertNotIn("ratio_rational", lo_rec["baseline"])
+        self.assertNotIn("delta_pct", lo_rec["baseline"])
+        # Derived >4096-bit delta/ratio omits *_rational cleanly without crashing.
+        hi_rec = next(r for r in q_milli["records"] if r["id"] == "ext#0")
+        self.assertNotIn("delta_rational", hi_rec["baseline"])
+        self.assertNotIn("ratio_rational", hi_rec["baseline"])
+
+        # Multi-unit result omits unit_summary cleanly.
+        q_all = qmod.query_quantities(doc, limit=0)
+        self.assertEqual(q_all["matched"], 3)
+        self.assertNotIn("unit_summary", q_all)
+
+        # extract_quantities enforces MAX_QUANTITIES_PER_GROUP fail-closed.
+        fake_rec = type("Rec", (), {"record_id": "ax:quantities:big", "statement": {"schema": qmod.SCHEMA_VERSION, "records": [{}] * (qmod.MAX_QUANTITIES_PER_GROUP + 1)}})()
+        fake_doc = type("Doc", (), {"knowledge_records": (fake_rec,)})()
+        with self.assertRaisesRegex(ValueError, "MAX_QUANTITIES_PER_GROUP"):
+            qmod.extract_quantities(fake_doc)  # type: ignore[arg-type]
+
+        # CLI rejects empty or duplicate --cond cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp) / "q.ntkf"
+            p.write_bytes(tc.encode_tkf(doc))
+            for bad_args in (
+                ["quantities", str(p), "--cond", "=v"],
+                ["quantities", str(p), "--cond", "k=1", "--cond", "k=2"],
+                ["quantities", str(p), "--cond", "noequals"],
+            ):
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                    cli.main(bad_args)
 
     def test_roundtrip_query_cli_and_duplicate_id_refusal(self):
         r1 = qmod.QuantityRecord.from_raw(

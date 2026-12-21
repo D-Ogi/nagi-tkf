@@ -906,7 +906,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     p.add_argument("--cond", action="append", default=[], help="Condition filter k=v (repeatable)")
     p.add_argument("--sort", choices=("value", "date", "id"), default="value")
     p.add_argument("--asc", action="store_true")
-    p.add_argument("--limit", type=int, default=50)
+    p.add_argument("--limit", type=int, default=50, help="Max records to display (0 = unlimited, default: 50)")
     p.set_defaults(func=cmd_quantities)
 
     from . import compact_cli, expl_cli, gain_cli

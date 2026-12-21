@@ -23,11 +23,14 @@ ALLOWED_RELATIONS = frozenset({"eq", "ge", "le", "gt", "lt", "approx"})
 MAX_QUANTITIES_PER_GROUP = 4096
 MAX_CONDITIONS_PER_RECORD = 32
 MAX_LABEL_LEN = 256
+MAX_DECIMAL_PLACES = 64
+MAX_DECIMAL_STR_BITS = 1024
+MAX_BASE10_INT_BITS = 14000
 
-_DEC_RE = re.compile(r"^([+-]?)(\d+)(?:\.(\d+))?\Z")
-_FRAC_RE = re.compile(r"^([+-]?\d+)/([1-9]\d*)\Z")
+_DEC_RE = re.compile(r"^([+-]?)([0-9]+)(?:\.([0-9]+))?\Z")
+_FRAC_RE = re.compile(r"^([+-]?[0-9]+)/([1-9][0-9]*)\Z")
 _KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,63}\Z")
-_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
+_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 
 
 def _clean_text(val: Any, field_name: str, *, allow_empty: bool = False, max_len: int = MAX_LABEL_LEN) -> str:
@@ -62,23 +65,32 @@ def parse_exact_rational(raw: Any, field_name: str = "value") -> Fraction:
     if isinstance(raw, Fraction):
         return _check_rational_bits(raw, field_name)
     if isinstance(raw, int):
-        return _check_rational_bits(Fraction(raw, 1), field_name)
+        if raw.bit_length() > ek.MAX_RATIONAL_BITS:
+            raise ValueError(f"{field_name} exceeds MAX_RATIONAL_BITS ({ek.MAX_RATIONAL_BITS})")
+        return Fraction(raw, 1)
     if isinstance(raw, str):
-        s = raw.strip()
-        if not s or len(s) > ek.MAX_RATIONAL_STR_LEN:
+        if not raw or len(raw) > ek.MAX_RATIONAL_STR_LEN:
             raise ValueError(f"{field_name} string empty or exceeds {ek.MAX_RATIONAL_STR_LEN} chars")
-        m_frac = _FRAC_RE.match(s)
+        if raw != raw.strip():
+            raise ValueError(f"{field_name} must not have leading or trailing whitespace")
+        m_frac = _FRAC_RE.match(raw)
         if m_frac:
-            return _check_rational_bits(Fraction(int(m_frac.group(1)), int(m_frac.group(2))), field_name)
-        m_dec = _DEC_RE.match(s)
+            num_i = int(m_frac.group(1))
+            den_i = int(m_frac.group(2))
+            if num_i.bit_length() > ek.MAX_RATIONAL_BITS or den_i.bit_length() > ek.MAX_RATIONAL_BITS:
+                raise ValueError(f"{field_name} exceeds MAX_RATIONAL_BITS ({ek.MAX_RATIONAL_BITS})")
+            return _check_rational_bits(Fraction(num_i, den_i), field_name)
+        m_dec = _DEC_RE.match(raw)
         if m_dec:
             sign = -1 if m_dec.group(1) == "-" else 1
             whole = m_dec.group(2)
             frac = m_dec.group(3) or ""
-            den = 10 ** len(frac)
-            num = sign * int(whole + frac)
-            return _check_rational_bits(Fraction(num, den), field_name)
-        raise ValueError(f"{field_name} is not a valid exact decimal or fraction string: {s!r}")
+            den_i = 10 ** len(frac)
+            num_i = sign * int(whole + frac)
+            if num_i.bit_length() > ek.MAX_RATIONAL_BITS or den_i.bit_length() > ek.MAX_RATIONAL_BITS:
+                raise ValueError(f"{field_name} exceeds MAX_RATIONAL_BITS ({ek.MAX_RATIONAL_BITS})")
+            return _check_rational_bits(Fraction(num_i, den_i), field_name)
+        raise ValueError(f"{field_name} is not a valid exact decimal or fraction string: {raw!r}")
     if isinstance(raw, Mapping):
         if set(raw.keys()) != {"num", "den"}:
             raise ValueError(f"{field_name} object must have exact keys {{'num', 'den'}}, got {sorted(raw.keys())}")
@@ -88,8 +100,20 @@ def parse_exact_rational(raw: Any, field_name: str = "value") -> Fraction:
             raise ValueError(f"{field_name}.num must be an integer")
         if isinstance(den, bool) or not isinstance(den, int) or den <= 0:
             raise ValueError(f"{field_name}.den must be a positive integer")
+        if num.bit_length() > ek.MAX_RATIONAL_BITS or den.bit_length() > ek.MAX_RATIONAL_BITS:
+            raise ValueError(f"{field_name} exceeds MAX_RATIONAL_BITS ({ek.MAX_RATIONAL_BITS})")
         return _check_rational_bits(Fraction(num, den), field_name)
     raise ValueError(f"{field_name} unsupported type: {type(raw).__name__}")
+
+
+def _fits_wire_rational(f: Fraction) -> bool:
+    return f.numerator.bit_length() <= ek.MAX_RATIONAL_BITS and f.denominator.bit_length() <= ek.MAX_RATIONAL_BITS
+
+
+def _format_int_safe(n: int) -> str:
+    if n.bit_length() <= MAX_BASE10_INT_BITS:
+        return str(n)
+    return hex(n)
 
 
 def rational_to_wire(f: Fraction) -> Dict[str, int]:
@@ -99,9 +123,11 @@ def rational_to_wire(f: Fraction) -> Dict[str, int]:
 
 
 def format_exact_quantity(f: Fraction) -> str:
-    """Format a Fraction as an exact terminating decimal when denominator has only 2,5 factors, else 'num/den'."""
+    """Format a Fraction as an exact terminating decimal within bounded precision, else exact 'num/den'."""
     if f.denominator == 1:
-        return str(f.numerator)
+        return _format_int_safe(f.numerator)
+    if f.numerator.bit_length() > MAX_DECIMAL_STR_BITS or f.denominator.bit_length() > MAX_DECIMAL_STR_BITS:
+        return f"{_format_int_safe(f.numerator)}/{_format_int_safe(f.denominator)}"
     d = f.denominator
     n2 = 0
     while d % 2 == 0:
@@ -111,9 +137,9 @@ def format_exact_quantity(f: Fraction) -> str:
     while d % 5 == 0:
         d //= 5
         n5 += 1
-    if d != 1:
-        return f"{f.numerator}/{f.denominator}"
     places = max(n2, n5)
+    if d != 1 or places > MAX_DECIMAL_PLACES:
+        return f"{_format_int_safe(f.numerator)}/{_format_int_safe(f.denominator)}"
     scale_num = abs(f.numerator) * (5 ** (places - n5)) * (2 ** (places - n2))
     digits = str(scale_num).rjust(places + 1, "0")
     sign = "-" if f.numerator < 0 else ""
@@ -133,10 +159,16 @@ def _parse_conditions(raw: Any) -> Mapping[str, Union[str, int, bool]]:
     for k in sorted(raw.keys()):
         if not isinstance(k, str) or not _KEY_RE.match(k):
             raise ValueError(f"invalid condition key: {k!r}")
+        if k == "op":
+            raise ValueError("condition key 'op' is reserved by NAGI-TKF Expr AST")
         v = raw[k]
         if isinstance(v, float):
             raise ValueError(f"condition {k!r} forbids float values")
-        if isinstance(v, bool) or isinstance(v, int):
+        if isinstance(v, bool):
+            out[k] = v
+        elif isinstance(v, int):
+            if v.bit_length() > ek.MAX_RATIONAL_BITS:
+                raise ValueError(f"condition {k!r} integer exceeds MAX_RATIONAL_BITS ({ek.MAX_RATIONAL_BITS})")
             out[k] = v
         elif isinstance(v, str):
             out[k] = _clean_text(v, f"conditions[{k!r}]")
@@ -211,11 +243,13 @@ class QuantityRecord:
                 "subject": self.baseline_subject,
                 "value": format_exact_quantity(self.baseline_value),
                 "delta": format_exact_quantity(delta),
-                "delta_rational": rational_to_wire(delta),
             }
+            if _fits_wire_rational(delta):
+                entry["delta_rational"] = rational_to_wire(delta)
             if self.baseline_value != 0:
                 ratio = self.value / self.baseline_value
-                entry["ratio_rational"] = rational_to_wire(ratio)
+                if _fits_wire_rational(ratio):
+                    entry["ratio_rational"] = rational_to_wire(ratio)
                 pct = (delta * Fraction(100, 1)) / self.baseline_value
                 entry["delta_pct"] = format_exact_quantity(round(pct, 2))
             d["baseline"] = entry
@@ -309,6 +343,8 @@ def build_quantity_kobj(
     records: Sequence[QuantityRecord],
 ) -> ek.KnowledgeRecord:
     """Package validated QuantityRecords into a deterministic zero-float KOBJ AXIOM record."""
+    if not isinstance(group_id, str) or not _KEY_RE.match(group_id):
+        raise ValueError(f"group_id must match {_KEY_RE.pattern}, got {group_id!r}")
     if len(records) > MAX_QUANTITIES_PER_GROUP:
         raise ValueError(f"too many quantities in group {group_id!r} ({len(records)} > {MAX_QUANTITIES_PER_GROUP})")
     sorted_recs = sorted(records, key=lambda r: (r.record_id, r.node_label, r.metric, r.subject))
@@ -353,6 +389,10 @@ def extract_quantities(doc: tc.TKFDocument) -> List[QuantityRecord]:
         raw_list = rec.statement.get("records")
         if not isinstance(raw_list, (list, tuple)):
             raise ValueError(f"KOBJ {rec.record_id!r} has non-sequence 'records'")
+        if len(raw_list) > MAX_QUANTITIES_PER_GROUP:
+            raise ValueError(
+                f"KOBJ {rec.record_id!r} exceeds MAX_QUANTITIES_PER_GROUP ({len(raw_list)} > {MAX_QUANTITIES_PER_GROUP})"
+            )
         for item in raw_list:
             q = QuantityRecord.from_raw(item)
             if q.record_id in seen_ids:
@@ -386,7 +426,6 @@ def query_quantities(
     hi = parse_exact_rational(max_value, "max_value") if max_value is not None else None
     subj_q = subject.lower() if subject else None
     metric_q = metric.lower() if metric else None
-    unit_q = unit.lower() if unit else None
     status_q = status.upper() if status else None
 
     all_recs = extract_quantities(doc)
@@ -396,7 +435,7 @@ def query_quantities(
             continue
         if metric_q and r.metric.lower() != metric_q:
             continue
-        if unit_q and r.unit.lower() != unit_q:
+        if unit is not None and r.unit != unit:
             continue
         if status_q and r.status.upper() != status_q:
             continue

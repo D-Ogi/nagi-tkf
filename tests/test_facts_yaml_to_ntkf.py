@@ -241,6 +241,62 @@ class FactsYamlToNtkfTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
                 conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=8)
 
+            # Duplicate measurements: key, Infinity/-Infinity, non-object items, stray item after [], cross-area duplicate id.
+            (tdir / "a.yaml").write_text(
+                "area: a\nfacts:\n  - id: M1\n    status: MEASURED\n    claim: \"one\"\n"
+                "    measurements: []\n    measurements: []\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "duplicate key 'measurements'"):
+                conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=8)
+
+            for bad_const in ("Infinity", "-Infinity"):
+                (tdir / "a.yaml").write_text(
+                    "area: a\nfacts:\n  - id: M1\n    status: MEASURED\n    claim: \"one\"\n"
+                    f"    measurements:\n      - {{\"subject\": \"S\", \"metric\": \"fps\", \"value\": {bad_const}, \"unit\": \"FPS\"}}\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(ValueError, "non-standard JSON constant"):
+                    conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=8)
+
+            (tdir / "a.yaml").write_text(
+                "area: a\nfacts:\n  - id: M1\n    status: MEASURED\n    claim: \"one\"\n"
+                "    measurements:\n      - [1, 2]\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "measurement must be a JSON object"):
+                conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=8)
+
+            (tdir / "a.yaml").write_text(
+                "area: a\nfacts:\n  - id: M1\n    status: MEASURED\n    claim: \"one\"\n"
+                "    measurements: [123]\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "inline measurement must be a JSON object"):
+                conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=8)
+
+            (tdir / "a.yaml").write_text(
+                "area: a\nfacts:\n  - id: M1\n    status: MEASURED\n    claim: \"one\"\n"
+                "    measurements: []\n      - {\"subject\": \"S\", \"metric\": \"fps\", \"value\": \"1\", \"unit\": \"FPS\"}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "outside an open edges or measurements list"):
+                conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=8)
+
+            (tdir / "a.yaml").write_text(
+                "area: a\nfacts:\n  - id: M1\n    status: MEASURED\n    claim: \"one\"\n"
+                "    measurements:\n      - {\"id\": \"shared\", \"subject\": \"S1\", \"metric\": \"fps\", \"value\": \"1\", \"unit\": \"FPS\"}\n",
+                encoding="utf-8",
+            )
+            (tdir / "b.yaml").write_text(
+                "area: b\nfacts:\n  - id: M2\n    status: MEASURED\n    claim: \"two\"\n"
+                "    measurements:\n      - {\"id\": \"shared\", \"subject\": \"S2\", \"metric\": \"fps\", \"value\": \"2\", \"unit\": \"FPS\"}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "duplicate quantity record id across facts"):
+                conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=8)
+            (tdir / "b.yaml").unlink()
+
             (tdir / "a.yaml").write_text(
                 "area: a\nfacts:\n"
                 "  - id: M1\n   bad_indent: \"oops\"\n",

@@ -552,6 +552,7 @@ def compile_facts_dir_to_ntkf(
     ref_adj_out: List[List[int]] = [[] for _ in range(n_nodes)]
     seen_fact_edges: Set[Tuple[int, int, str]] = set()
     quantities_by_area: Dict[str, List[qmod.QuantityRecord]] = collections.defaultdict(list)
+    seen_quantity_ids: Set[str] = set()
     total_quantities = 0
 
     for nid, (aid, area_name, fact) in fact_meta_by_node.items():
@@ -584,6 +585,9 @@ def compile_facts_dir_to_ntkf(
                 raise ValueError(
                     f"measurement {qrec.record_id!r} inside fact {fact['id']!r} cannot target {qrec.node_label!r}"
                 )
+            if qrec.record_id in seen_quantity_ids:
+                raise ValueError(f"duplicate quantity record id across facts: {qrec.record_id!r}")
+            seen_quantity_ids.add(qrec.record_id)
             quantities_by_area[area_name].append(qrec)
             total_quantities += 1
             add_rel(nid, "RELATED_CONCEPT", False, f"subject:{qrec.subject}", scope_nid, 2)
@@ -939,6 +943,7 @@ def compile_facts_dir_to_ntkf(
     doc.edge_roles = ab.compute_canonical_l2_edge_roles(doc)
     encoded = tc.encode_tkf(doc)
     verified = tc.decode_tkf(encoded)
+    qmod.extract_quantities(verified)
     return verified, encoded
 
 
