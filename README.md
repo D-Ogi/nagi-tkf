@@ -6,7 +6,7 @@
 
 `NAGI-TKF` is used in practice alongside the open-source Windows 11 AMD GPU driver [D-Ogi/amdgpu-wddm](https://github.com/D-Ogi/amdgpu-wddm) (`gfx1013` / BC-250, PlayStation 5 Oberon, and newer AMD GPUs):
 
-- **Cumulative hardware and driver memory (`examples/amdgpu-wddm-facts.ntkf`):** `tools/facts_yaml_to_ntkf.py` compiles the driver's live evidence-backed facts graph (`8` subsystem areas, `987` facts: `818` measured, `149` confirmed, `15` hypothesis, `5` refuted; `460` typed `uses`/`supports`/`supersedes`/`refutes` edges covering `gfx1013` silicon, WDDM, KMD, DPM, DCN display, RADV, vkd3d-proton, DXVK, and HLK) into a single `580,288 B` zero-copy, verify-before-parse `.ntkf` container with pinned Page-0 `BOOT` and NPT-CQA INT8 spectral indexing.
+- **Cumulative hardware and driver memory (`examples/amdgpu-wddm-facts.ntkf`):** `tools/facts_yaml_to_ntkf.py` compiles the driver's live evidence-backed facts graph (`8` subsystem areas, `987` facts: `818` measured, `149` confirmed, `15` hypothesis, `5` refuted; `460` typed `uses`/`supports`/`supersedes`/`refutes` edges covering `gfx1013` silicon, WDDM, KMD, DPM, DCN display, RADV, vkd3d-proton, DXVK, and HLK) into a single `1,563,456 B` lossless `VERBATIM` zero-copy, verify-before-parse `.ntkf` container with pinned Page-0 `BOOT`, `114,743` packed `TOKS` tokens (zero claim truncation, preserving full `claim`, `status_text`, `detail`, `why`, `evidence`, `date`, and `source` fields), `10,112` `RELT` propositions, and NPT-CQA INT8 spectral indexing.
 - **Microsecond cone queries without context drift:** agents and engineers across sessions query exact prerequisite and refutation cones (`mmap-cone`) or semantic concepts (`semantic-query`) directly from the authenticated container instead of re-reading hundreds of kilobytes of prose or reviving already-refuted hardware hypotheses.
 - **Multilinear profiling and verification discipline:** the same zero-trust, multilinear tensor methodology backs multi-factor driver performance analysis and verifiable engineering claims.
 
@@ -24,6 +24,7 @@ python tkf.py verify examples/openai-sac-atg.ntkf
 python tkf.py verify examples/nagi-npt-cqa.ntkf
 python tkf.py verify examples/nagi-tkf-discoveries.ntkf
 python tkf.py verify examples/amdgpu-wddm-facts.ntkf
+python tkf.py node examples/amdgpu-wddm-facts.ntkf fact:M933 --text --max-tokens 0
 python tkf.py semantic-query examples/amdgpu-wddm-facts.ntkf "gfx1013 dpm vram" --top 5
 python tkf.py mmap-cone examples/amdgpu-wddm-facts.ntkf fact:M934 --max-depth 3
 python tkf.py semantic-query examples/openai-sac-atg.ntkf witt --top 5
@@ -42,14 +43,14 @@ License: PolyForm Noncommercial License 1.0.0 ([LICENSE.md](LICENSE.md)). Formal
 
 ## Bundled Self-Verifying Example Containers (`examples/`)
 
-Every `.ntkf` file in `examples/` is a native 20-section `NAGI-TKF v1-rc1` (`SEMANTIC_TENSOR`, with pinned Page-0 `BOOT` embedded) binary verified bit-exact by `python tkf.py verify` and `nagi-tkf-verifier`; opt-in `.ntkc` compact transport examples require explicit `--allow-compressed` in `python tkf.py compact verify` and `nagi-tkf-verifier --compact --allow-compressed`:
+Every `.ntkf` file in `examples/` is a native 20-section `NAGI-TKF v1-rc1` container with pinned Page-0 `BOOT` embedded (`SEMANTIC_TENSOR` for math monographs; `VERBATIM` for the lossless `amdgpu-wddm-facts.ntkf` memory graph) verified bit-exact by `python tkf.py verify` and `nagi-tkf-verifier`; opt-in `.ntkc` compact transport examples require explicit `--allow-compressed` in `python tkf.py compact verify` and `nagi-tkf-verifier --compact --allow-compressed`:
 
 | File | Size | Nodes / Edges | Epistemic Payload (`KOBJ` / `OPDF` / `CERT`) | Contents |
 |---|---:|---:|---:|---|
 | [examples/openai-sac-atg.ntkf](examples/openai-sac-atg.ntkf) | `575,436 B` | `865` / `2,573` | `2` / `0` / `1` | OpenAI 12,282-line adelic tensor geometry monograph (`100.0%` coverage, `0` unresolved refs, `EROL` roles; Apache-2.0, see [THIRD-PARTY.md](THIRD-PARTY.md)) |
 | [examples/nagi-npt-cqa.ntkf](examples/nagi-npt-cqa.ntkf) | `112,863 B` | `77` / `184` | `2` / `0` / `1` | NPT-CQA non-power-of-two conflict-free quantization paper (`100.0%` coverage, `EROL` roles) |
 | [examples/nagi-tkf-discoveries.ntkf](examples/nagi-tkf-discoveries.ntkf) | `300,350 B` | `66` / `165` | `90` / `3` / `123` | Full Theorems A-Z compendium (`docs/NAGI-TKF-COMPENDIUM.tex` + `docs/EPISTEMIC-DISCOVERY-REPORT.md`), all 4 epistemic milestones, declarative operators, Crucial Derivative Experiment, `FINITE_HITTING_SET_CERT` proof repair, and Theorem A3 algebraic core verification |
-| [examples/amdgpu-wddm-facts.ntkf](examples/amdgpu-wddm-facts.ntkf) | `580,288 B` | `996` / `1,455` | `1` / `0` / `0` | Live hardware and driver epistemic memory compiled from [D-Ogi/amdgpu-wddm](https://github.com/D-Ogi/amdgpu-wddm) (`8` YAML areas, `987` facts: `818` measured, `149` confirmed, `15` hypothesis, `5` refuted; `460` typed `uses`/`supports`/`supersedes`/`refutes` edges, `8,262` `RELT` propositions, `384`-concept rank-24 INT8 `FACT` manifold, generated by [tools/facts_yaml_to_ntkf.py](tools/facts_yaml_to_ntkf.py)) |
+| [examples/amdgpu-wddm-facts.ntkf](examples/amdgpu-wddm-facts.ntkf) | `1,563,456 B` | `996` / `1,455` | `1` / `0` / `0` | Lossless `VERBATIM` hardware and driver epistemic memory compiled from [D-Ogi/amdgpu-wddm](https://github.com/D-Ogi/amdgpu-wddm) (`8` YAML areas, `987` facts: `818` measured, `149` confirmed, `15` hypothesis, `5` refuted; `0` truncated claims, `114,743` `TOKS` tokens, `27,111` `SYMT` symbols, `460` typed `uses`/`supports`/`supersedes`/`refutes` edges, `10,112` `RELT` propositions, `384`-concept rank-24 INT8 `FACT` manifold, generated by [tools/facts_yaml_to_ntkf.py](tools/facts_yaml_to_ntkf.py)) |
 | [examples/mistral-422b-rank1-q4-patch.ntkc](examples/mistral-422b-rank1-q4-patch.ntkc) | `2,602 B` | `5,632 x 1,536` | opt-in `NTKC-v1` (`RANS_O0`, `--allow-compressed`) | Lossless bit-exact rank-1 Q4 SVD weight patch (`layers.42.routed_expert_up_proj`, Mistral 422B local test fix): `12 B` minimal micro-boot (`NTKC1:Q4SVD`) + 12-bit Order-0 rANS (`215 B` smaller than `2,817 B` QR v40 `zlib`, `13.75x` smaller than `35,774 B` QR PNG, bit-exact SafeTensors round-trip) |
 
 ---

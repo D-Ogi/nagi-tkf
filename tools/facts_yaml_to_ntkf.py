@@ -25,7 +25,20 @@ from nagi_tkf import core as tc  # noqa: E402
 from nagi_tkf import epistemic_kernel as ek  # noqa: E402
 from nagi_tkf import tensor_factor as tf  # noqa: E402
 
-_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{1,47}")
+_WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{1,47}")
+_PURE_NUM_OR_DATE_RE = re.compile(r"^(?:\d+(?:[._-]\d+)*)$")
+_FACT_FIELD_ORDER: Tuple[str, ...] = (
+    "id",
+    "status",
+    "date",
+    "date_from",
+    "source",
+    "claim",
+    "status_text",
+    "detail",
+    "why",
+    "evidence",
+)
 _STOPWORDS = frozenset({
     "to", "of", "in", "on", "at", "by", "is", "as", "be", "an", "or", "if",
     "it", "no", "up", "do", "so", "we", "us", "he", "my", "holds", "hold",
@@ -81,17 +94,31 @@ def _strip_forbidden(text: str) -> str:
         ch for ch in text
         if ord(ch) not in tc._FORBIDDEN_BIDI_CPS
         and not (0x7F <= ord(ch) <= 0x9F)
-        and (ord(ch) >= 32 or ch in "\t\n")
+        and (ord(ch) >= 32 or ch in "\t\n\r")
     )
     return " ".join(cleaned.split())
+
+
+def _format_scalar(val: Any) -> str:
+    """Format a parsed YAML scalar canonically (lowercase YAML booleans)."""
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    return str(val)
 
 
 def _scalar(text: str, where: str) -> Any:
     text = text.strip()
     if text.startswith('"'):
-        val = json.loads(text)
+        try:
+            val = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{where}: invalid quoted scalar ({exc})") from exc
         if not isinstance(val, str):
             raise ValueError(f"{where}: quoted scalar must decode to string")
+        try:
+            val.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"{where}: quoted scalar contains invalid Unicode surrogate") from exc
         return val
     if re.fullmatch(r"-?\d+", text):
         return int(text)
@@ -118,8 +145,8 @@ def _validate_edge_obj(edge: Any, where: str) -> Dict[str, Any]:
     return edge
 
 
-def parse_facts_yaml(path: pathlib.Path) -> Tuple[bytes, List[Dict[str, Any]]]:
-    """Parse one strict-subset facts YAML file safely, recording exact byte spans per fact."""
+def parse_facts_yaml_with_meta(path: pathlib.Path) -> Tuple[bytes, Dict[str, Any], List[Dict[str, Any]]]:
+    """Parse one strict-subset facts YAML file safely, recording top-level metadata and exact byte spans."""
     raw = tc.read_bounded_regular_file(path, tc.MAX_FILE_BYTES)
     try:
         text = raw.decode("utf-8")
@@ -127,9 +154,12 @@ def parse_facts_yaml(path: pathlib.Path) -> Tuple[bytes, List[Dict[str, Any]]]:
         raise ValueError(f"{path.name}: file is not valid UTF-8 ({exc})") from exc
 
     lines = text.splitlines(keepends=True)
+    meta: Dict[str, Any] = {}
     facts: List[Dict[str, Any]] = []
     cur: Dict[str, Any] | None = None
     in_edges = False
+    seen_edges_key = False
+    facts_state: str | None = None
     offset = 0
 
     for lineno, raw_line in enumerate(lines, 1):
@@ -141,27 +171,37 @@ def parse_facts_yaml(path: pathlib.Path) -> Tuple[bytes, List[Dict[str, Any]]]:
             offset += line_bytes
             continue
         if line == "facts:" or line == "facts: []":
+            if facts_state is not None or cur is not None:
+                raise ValueError(f"{where}: duplicate or misplaced {line!r} declaration")
+            facts_state = "empty" if line == "facts: []" else "open"
             offset += line_bytes
             continue
-        if cur is None and re.match(r"^(area|order|title|description):", line):
-            _, rest_top = line.split(":", 1)
-            _scalar(rest_top, where)
+        if facts_state is None and cur is None and re.match(r"^(area|order|title|description):", line):
+            m_key, rest_top = line.split(":", 1)
+            if m_key in meta:
+                raise ValueError(f"{where}: duplicate top-level key {m_key!r}")
+            meta[m_key] = _scalar(rest_top, where)
             offset += line_bytes
             continue
         if line.startswith("  - id: "):
+            if facts_state != "open":
+                raise ValueError(f"{where}: fact entry not allowed (facts_state={facts_state!r})")
             if cur is not None:
                 cur["_byte_end"] = offset
-            fid = str(_scalar(line[8:], where))
-            if not fid:
-                raise ValueError(f"{where}: empty fact id")
+            raw_fid = _scalar(line[8:], where)
+            fid = _format_scalar(raw_fid)
+            clean_fid = _strip_forbidden(fid)
+            if not clean_fid or clean_fid != fid or any(ch.isspace() for ch in clean_fid):
+                raise ValueError(f"{where}: invalid or non-canonical fact id {fid!r}")
             cur = {
-                "id": fid,
+                "id": clean_fid,
                 "edges": [],
                 "_byte_start": offset,
                 "_byte_end": offset + line_bytes,
             }
             facts.append(cur)
             in_edges = False
+            seen_edges_key = False
         elif line.startswith("      - "):
             if cur is None or not in_edges:
                 raise ValueError(f"{where}: edge outside an open edges list")
@@ -172,13 +212,16 @@ def parse_facts_yaml(path: pathlib.Path) -> Tuple[bytes, List[Dict[str, Any]]]:
             cur["edges"].append(_validate_edge_obj(edge, where))
             cur["_byte_end"] = offset + line_bytes
         else:
-            m = re.match(r"^    ([a-z_]+):(.*)$", line)
+            m = re.match(r"^    ([a-z][a-z0-9_]*):(.*)$", line)
             if not m or cur is None:
                 raise ValueError(f"{where}: unrecognized or misindented YAML line: {line[:60]!r}")
             key, rest = m.group(1), m.group(2)
             if key == "id":
                 raise ValueError(f"{where}: cannot redefine fact 'id'")
             if key == "edges":
+                if seen_edges_key:
+                    raise ValueError(f"{where}: duplicate key 'edges'")
+                seen_edges_key = True
                 rest_s = rest.strip()
                 if rest_s == "":
                     cur["edges"] = []
@@ -207,13 +250,59 @@ def parse_facts_yaml(path: pathlib.Path) -> Tuple[bytes, List[Dict[str, Any]]]:
 
     if cur is not None:
         cur["_byte_end"] = len(raw)
+    return raw, meta, facts
+
+
+def parse_facts_yaml(path: pathlib.Path) -> Tuple[bytes, List[Dict[str, Any]]]:
+    """Parse one strict-subset facts YAML file safely, recording exact byte spans per fact."""
+    raw, _, facts = parse_facts_yaml_with_meta(path)
     return raw, facts
+
+
+def _norm_status(fact: Dict[str, Any]) -> str:
+    return _strip_forbidden(_format_scalar(fact.get("status", "HYPOTHESIS"))) or "HYPOTHESIS"
+
+
+def _fact_token_stream(fact: Dict[str, Any]) -> List[str]:
+    """Build a deterministic, lossless token stream preserving every non-empty scalar field of a fact."""
+    toks: List[str] = []
+    ordered_keys = list(_FACT_FIELD_ORDER) + sorted(
+        k for k in fact
+        if not k.startswith("_") and k != "edges" and k not in _FACT_FIELD_ORDER
+    )
+    for key in ordered_keys:
+        val = fact.get(key)
+        if val is None:
+            continue
+        norm = _norm_status(fact) if key == "status" else _strip_forbidden(_format_scalar(val))
+        if not norm:
+            continue
+        toks.append(f"[{key}]")
+        toks.extend(norm.split())
+    return toks
+
+
+def extract_node_text(doc: tc.TKFDocument, label: str) -> str:
+    """Return detokenized lossless TOKS text for a labeled node (or its full untruncated title if TOKS is empty)."""
+    for nd in doc.nodes:
+        if nd.label_sym_id != tc.NONE_U32 and doc.symbols[nd.label_sym_id] == label:
+            if nd.tok_len > 0:
+                parts: List[str] = []
+                for i in range(nd.tok_len):
+                    t = doc.tokens[nd.tok_offset + i]
+                    if t & tc.TOKEN_MATH_BIT:
+                        parts.append(f"<MATH#{t & ~tc.TOKEN_MATH_BIT}>")
+                    else:
+                        parts.append(doc.symbols[t])
+                return " ".join(parts)
+            return doc.symbols[nd.title_sym_id] if nd.title_sym_id != tc.NONE_U32 else ""
+    raise KeyError(f"Node label not found: {label!r}")
 
 
 def _extract_terms(fact: Dict[str, Any], area_name: str) -> collections.Counter[str]:
     counts: collections.Counter[str] = collections.Counter()
     counts[area_name.lower()] += 3
-    status = str(fact.get("status", "")).lower()
+    status = _norm_status(fact).lower()
     if status:
         counts[f"status:{status}"] += 2
     for field, wt in (("claim", 3), ("status_text", 2), ("detail", 1), ("why", 1)):
@@ -224,7 +313,7 @@ def _extract_terms(fact: Dict[str, Any], area_name: str) -> collections.Counter[
             low = tok.strip(".-_").lower()
             if len(low) < 2 or len(low) > 40 or low in _STOPWORDS:
                 continue
-            if low.isdigit():
+            if _PURE_NUM_OR_DATE_RE.fullmatch(low):
                 continue
             counts[low] += wt
     return counts
@@ -235,12 +324,15 @@ def compile_facts_dir_to_ntkf(
     *,
     rank: int = 24,
     max_concepts: int = 384,
+    profile: int = tc.PROFILE_VERBATIM,
 ) -> Tuple[tc.TKFDocument, bytes]:
     """Compile all *.yaml files in facts_dir into a 20-section NAGI-TKF v1-rc1 container."""
     if isinstance(rank, bool) or not isinstance(rank, int) or not (1 <= rank <= tc.MAX_FACT_RANK):
         raise ValueError(f"rank must be an integer in 1..{tc.MAX_FACT_RANK}, got {rank!r}")
     if isinstance(max_concepts, bool) or not isinstance(max_concepts, int) or not (1 <= max_concepts <= tc.MAX_FACT_CONCEPTS):
         raise ValueError(f"max_concepts must be an integer in 1..{tc.MAX_FACT_CONCEPTS}, got {max_concepts!r}")
+    if isinstance(profile, bool) or profile not in tc.PROFILE_NAMES:
+        raise ValueError(f"profile must be one of {sorted(tc.PROFILE_NAMES)}, got {profile!r}")
     if facts_dir.is_symlink() or not facts_dir.is_dir():
         raise ValueError(f"facts_dir must be a regular non-symlink directory: {facts_dir}")
 
@@ -257,24 +349,36 @@ def compile_facts_dir_to_ntkf(
         sym_set.add(_strip_forbidden(s))
 
     art_records_raw: List[Tuple[int, str, bytes]] = []
-    area_entries: List[Tuple[int, str, bytes, List[Dict[str, Any]]]] = []
+    area_entries: List[Tuple[int, str, bytes, Dict[str, Any], List[Dict[str, Any]]]] = []
     for aid, path in enumerate(yaml_files):
         if path.is_symlink():
             raise ValueError(f"Refusing symlink input file: {path.name}")
         tc.validate_artifact_name(path.name)
-        raw_bytes, facts = parse_facts_yaml(path)
+        raw_bytes, area_meta, facts = parse_facts_yaml_with_meta(path)
         area_name = path.stem
         intern(path.name)
         art_records_raw.append((aid, path.name, raw_bytes))
-        area_entries.append((aid, area_name, raw_bytes, facts))
+        area_entries.append((aid, area_name, raw_bytes, area_meta, facts))
 
     # Build nodes: 0 = ROOT, 1..A = area SECTIONs, A+1.. = fact nodes
     draft_nodes: List[Dict[str, Any]] = []
+    draft_tokens: List[str] = []
     fact_id_to_node: Dict[str, int] = {}
     fact_meta_by_node: Dict[int, Tuple[int, str, Dict[str, Any]]] = {}
 
+    def append_node_tokens(toks: Sequence[str]) -> Tuple[int, int]:
+        if profile != tc.PROFILE_VERBATIM:
+            return 0, 0
+        start = len(draft_tokens)
+        for tok in toks:
+            clean_tok = _strip_forbidden(tok)
+            if clean_tok:
+                draft_tokens.append(clean_tok)
+        return start, len(draft_tokens) - start
+
     root_label = "doc:amdgpu-wddm-facts"
     root_title = "Nagi (amdgpu-wddm) Verified Hardware and Driver Facts Graph"
+    root_tok_off, root_tok_len = append_node_tokens(root_title.split())
     draft_nodes.append({
         "node_id": 0,
         "kind": tc.NODE_KIND_BY_NAME["ROOT"],
@@ -286,14 +390,33 @@ def compile_facts_dir_to_ntkf(
         "art_id": tc.NONE_U32,
         "src_start": 0,
         "src_end": 0,
+        "tok_offset": root_tok_off,
+        "tok_len": root_tok_len,
     })
 
     area_node_ids: Dict[str, int] = {}
     area_fact_nodes: Dict[str, List[int]] = {}
-    for aid, area_name, raw_bytes, _ in area_entries:
+    for aid, area_name, raw_bytes, area_meta, _ in area_entries:
         nid = len(draft_nodes)
         area_node_ids[area_name] = nid
         area_fact_nodes[area_name] = []
+        area_title_raw = _format_scalar(area_meta["title"]).strip() if "title" in area_meta else ""
+        area_title = _strip_forbidden(area_title_raw) or f"Facts area: {area_name}"
+        area_toks: List[str] = ["[area]", area_name]
+        if "order" in area_meta:
+            area_order = _strip_forbidden(_format_scalar(area_meta["order"]))
+            if area_order:
+                area_toks.extend(["[order]", area_order])
+        if area_title:
+            area_toks.append("[title]")
+            area_toks.extend(area_title.split())
+        area_desc_raw = _format_scalar(area_meta["description"]).strip() if "description" in area_meta else ""
+        if area_desc_raw:
+            area_desc = _strip_forbidden(area_desc_raw)
+            if area_desc:
+                area_toks.append("[description]")
+                area_toks.extend(area_desc.split())
+        a_tok_off, a_tok_len = append_node_tokens(area_toks)
         draft_nodes.append({
             "node_id": nid,
             "kind": tc.NODE_KIND_BY_NAME["SECTION"],
@@ -301,26 +424,26 @@ def compile_facts_dir_to_ntkf(
             "depth": 1,
             "parent_id": 0,
             "label": f"area:{area_name}",
-            "title": f"Facts area: {area_name}",
+            "title": area_title,
             "art_id": aid,
             "src_start": 0,
             "src_end": len(raw_bytes),
+            "tok_offset": a_tok_off,
+            "tok_len": a_tok_len,
         })
 
     status_counts: collections.Counter[str] = collections.Counter()
     edge_type_counts: collections.Counter[str] = collections.Counter()
 
-    for aid, area_name, _, facts in area_entries:
+    for aid, area_name, _, _, facts in area_entries:
         parent_nid = area_node_ids[area_name]
         for fact in facts:
             fid = str(fact["id"])
             if fid in fact_id_to_node:
                 raise ValueError(f"Duplicate fact id: {fid!r}")
-            status = str(fact.get("status", "HYPOTHESIS"))
+            status = _norm_status(fact)
             status_counts[status] += 1
-            claim = _strip_forbidden(str(fact.get("claim", "")))
-            if len(claim) > 200:
-                claim = claim[:197] + "..."
+            claim = _strip_forbidden(_format_scalar(fact.get("claim", "")))
             if status == "CONFIRMED":
                 kind = tc.NODE_KIND_BY_NAME["THEOREM"]
                 flags = tc.NODE_FLAG_HAS_LABEL | tc.NODE_FLAG_PROVED
@@ -338,6 +461,7 @@ def compile_facts_dir_to_ntkf(
             fact_id_to_node[fid] = nid
             fact_meta_by_node[nid] = (aid, area_name, fact)
             area_fact_nodes[area_name].append(nid)
+            f_tok_off, f_tok_len = append_node_tokens(_fact_token_stream(fact))
             draft_nodes.append({
                 "node_id": nid,
                 "kind": kind,
@@ -349,6 +473,8 @@ def compile_facts_dir_to_ntkf(
                 "art_id": aid,
                 "src_start": int(fact["_byte_start"]),
                 "src_end": int(fact["_byte_end"]),
+                "tok_offset": f_tok_off,
+                "tok_len": f_tok_len,
             })
 
     n_nodes = len(draft_nodes)
@@ -383,9 +509,20 @@ def compile_facts_dir_to_ntkf(
 
     for nid, (aid, area_name, fact) in fact_meta_by_node.items():
         scope_nid = area_node_ids[area_name]
-        status = str(fact.get("status", "HYPOTHESIS"))
+        status = _norm_status(fact)
         add_rel(nid, "RELATED_CONCEPT", False, f"status:{status}", scope_nid, 2)
         add_rel(nid, "RELATED_CONCEPT", False, f"area:{area_name}", scope_nid, 2)
+        for meta_key in ("date", "date_from", "source"):
+            raw_val = fact.get(meta_key)
+            if raw_val is not None:
+                norm_val = _strip_forbidden(_format_scalar(raw_val))
+                if norm_val:
+                    add_rel(nid, "RELATED_CONCEPT", False, f"{meta_key}:{norm_val}", scope_nid, 1)
+        ev_val = fact.get("evidence")
+        if ev_val is not None:
+            norm_ev = _strip_forbidden(_format_scalar(ev_val))
+            if norm_ev:
+                add_rel(nid, "CITES", False, norm_ev, scope_nid, 2)
         for edge in fact.get("edges", []):
             etype = str(edge["type"])
             to_id = str(edge["to"])
@@ -463,10 +600,12 @@ def compile_facts_dir_to_ntkf(
         for cnt, term in top_local:
             add_rel(nid, "CONTAINS_TERM", False, term, scope_nid, cnt)
 
-    # Intern all node labels/titles, concept symbols, and RELT string tails
+    # Intern all node labels/titles, lossless TOKS tokens, concept symbols, and RELT string tails
     for nd in draft_nodes:
         intern(nd["label"])
         intern(nd["title"])
+    for tok in draft_tokens:
+        intern(tok)
     for term in sorted(selected_concepts_set):
         intern(term)
     for (_, _, tin, tobj, _) in raw_rels:
@@ -477,6 +616,7 @@ def compile_facts_dir_to_ntkf(
     sym_list = sorted(sym_set, key=lambda s: s.encode("utf-8"))
     sym_map = {s: i for i, s in enumerate(sym_list)}
     n_syms = len(sym_list)
+    final_tokens = [sym_map[tok] for tok in draft_tokens]
 
     artifacts = [
         tc.ArtifactRec(
@@ -502,8 +642,8 @@ def compile_facts_dir_to_ntkf(
             art_id=nd["art_id"],
             src_byte_start=nd["src_start"],
             src_byte_end=nd["src_end"],
-            tok_offset=0,
-            tok_len=0,
+            tok_offset=nd["tok_offset"],
+            tok_len=nd["tok_len"],
             math_offset=0,
             math_len=0,
         )
@@ -543,7 +683,7 @@ def compile_facts_dir_to_ntkf(
     )
 
     # Build NPT-CQA INT8 spectral concept manifold (FACT)
-    concept_sym_ids = sorted(sym_map[_strip_forbidden(c)] for c in selected_concepts_set)
+    concept_sym_ids = sorted({sym_map[_strip_forbidden(c)] for c in selected_concepts_set})
     node_term_weights_ids: List[Dict[int, float]] = [
         {
             sym_map[_strip_forbidden(c)]: float(cnt)
@@ -570,7 +710,7 @@ def compile_facts_dir_to_ntkf(
     he_indptr = [0]
     he_members: List[int] = []
     he_roles: List[int] = []
-    for _, area_name, _, _ in area_entries:
+    for _, area_name, _, _, _ in area_entries:
         aid_node = area_node_ids[area_name]
         members = sorted(area_fact_nodes[area_name])
         if not members:
@@ -639,7 +779,7 @@ def compile_facts_dir_to_ntkf(
             0.0,
             0.0,
             float(dist_syms),
-            0.0,
+            float(nd["tok_len"]),
             float(pr[nid] * 1000.0),
             float(math.log2(span + 1.0)),
         ])
@@ -685,6 +825,9 @@ def compile_facts_dir_to_ntkf(
         },
         "steps": [],
         "metadata": {
+            "profile": tc.PROFILE_NAMES[profile],
+            "tokens_total": len(final_tokens),
+            "truncated_claims": 0,
             "uses_edges": edge_type_counts.get("uses", 0),
             "supports_edges": edge_type_counts.get("supports", 0),
             "supersedes_edges": edge_type_counts.get("supersedes", 0),
@@ -696,7 +839,7 @@ def compile_facts_dir_to_ntkf(
         artifacts=artifacts,
         symbols=sym_list,
         nodes=final_nodes,
-        tokens=[],
+        tokens=final_tokens,
         math_exprs=[],
         mast_nodes=[],
         edges=edges,
@@ -704,7 +847,7 @@ def compile_facts_dir_to_ntkf(
         sym_matrix=sym_matrix,
         features=features,
         coverage=coverage,
-        profile=tc.PROFILE_SEMANTIC_TENSOR,
+        profile=profile,
         relations=relations,
         factor=factor,
         edge_roles=(),
@@ -723,6 +866,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out", required=True, help="Output .ntkf path")
     parser.add_argument("--rank", type=int, default=24, help="NPT-CQA spectral manifold rank (default: 24)")
     parser.add_argument("--max-concepts", type=int, default=384, help="Maximum concept columns (default: 384)")
+    parser.add_argument(
+        "--profile",
+        choices=("verbatim", "semantic"),
+        default="verbatim",
+        help="NAGI-TKF profile: verbatim (default, lossless TOKS + full titles) or semantic (0-token TOKS, full titles)",
+    )
     args = parser.parse_args(argv)
 
     out_path = pathlib.Path(args.out)
@@ -733,6 +882,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         pathlib.Path(args.facts_dir),
         rank=args.rank,
         max_concepts=args.max_concepts,
+        profile=tc.PROFILE_BY_NAME[args.profile],
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if out_path.is_symlink():
@@ -740,12 +890,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     out_path.write_bytes(encoded)
     summary = {
         "status": "COMPILED_AND_VERIFIED",
+        "profile": tc.PROFILE_NAMES[verified.profile],
         "out": str(out_path),
         "bytes": len(encoded),
         "sha256": hashlib.sha256(encoded).hexdigest(),
         "root_merkle_sha256": verified.root_merkle_sha256.hex(),
         "artifacts": len(verified.artifacts),
         "nodes": len(verified.nodes),
+        "symbols": len(verified.symbols),
+        "tokens": len(verified.tokens),
         "edges": len(verified.edges.dst),
         "relations": len(verified.relations.head_node),
         "fact_concepts": verified.factor.num_concepts,

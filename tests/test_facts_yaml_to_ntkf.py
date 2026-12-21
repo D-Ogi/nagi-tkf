@@ -20,14 +20,27 @@ from nagi_tkf import tensor_factor as tf  # noqa: E402
 
 class FactsYamlToNtkfTests(unittest.TestCase):
     def test_synthetic_facts_yaml_compiles_deterministically_and_queries(self):
+        long_claim = (
+            "On unit A with tester.35 installed, llama-bench runs pp512 at 2157.75 and 2159.37 "
+            "for qwen2.5-1.5B Q4_K_M, 578.09 and 39.97 for Qwen3-8B Q8_0, and 662.50 and 74.52 "
+            "tokens per second for Qwen3.6-35B-A3B UD-IQ2_M with zero truncation past 200 chars"
+        )
+        self.assertGreater(len(long_claim), 240)
         hw_yaml = (
             "area: hardware\n"
+            "title: \"Hardware facts\"\n"
+            "description: \"Verified silicon measurements\"\n"
             "facts:\n"
             "  - id: M1\n"
             "    status: CONFIRMED\n"
             "    date: 2026-12-01\n"
-            "    claim: \"gfx1013 unified GDDR6 bandwidth reaches 388 GB/s\"\n"
-            "    detail: \"Measured across 256-bit bus with 32B channels.\"\n"
+            "    date_from: 2026-11-15\n"
+            "    source: \"lab-unit-a\"\n"
+            f"    claim: \"{long_claim}\"\n"
+            "    status_text: \"CONFIRMED (two invocations, zero regression)\"\n"
+            "    detail: \"Measured across 256-bit bus with 32B channels and ggml-hip.dll 8E7D9FD1.\"\n"
+            "    why: \"Establishes bandwidth and inference baseline.\"\n"
+            "    evidence: \"[HIP parity](../evidence/windows/2026-12-01-parity/README.md)\"\n"
             "    edges: []\n"
             "  - id: M2\n"
             "    status: MEASURED\n"
@@ -49,8 +62,10 @@ class FactsYamlToNtkfTests(unittest.TestCase):
             doc1, raw1 = conv.compile_facts_dir_to_ntkf(tdir, rank=4, max_concepts=32)
             doc2, raw2 = conv.compile_facts_dir_to_ntkf(tdir, rank=4, max_concepts=32)
             self.assertEqual(raw1, raw2)
+            self.assertEqual(doc1.profile, tc.PROFILE_VERBATIM)
             self.assertTrue(doc1.embed_boot)
             self.assertEqual(len(doc1.nodes), 5)  # ROOT + 1 area + 3 facts
+            self.assertGreater(len(doc1.tokens), 50)
             self.assertEqual(len(doc1.knowledge_records), 1)
             stmt = doc1.knowledge_records[0].statement
             meta = doc1.knowledge_records[0].metadata
@@ -60,6 +75,49 @@ class FactsYamlToNtkfTests(unittest.TestCase):
             self.assertEqual(stmt["typed_edges"], 2)
             self.assertEqual(meta["uses_edges"], 1)
             self.assertEqual(meta["refutes_edges"], 1)
+            self.assertEqual(meta["truncated_claims"], 0)
+            self.assertEqual(meta["tokens_total"], len(doc1.tokens))
+            self.assertEqual(meta["profile"], "VERBATIM")
+
+            # Verify zero truncation in title and 100% lossless preservation of every field in TOKS.
+            m1_node = next(nd for nd in doc1.nodes if doc1.symbols[nd.label_sym_id] == "fact:M1")
+            m1_title = doc1.symbols[m1_node.title_sym_id]
+            self.assertEqual(m1_title, f"[CONFIRMED] {long_claim}")
+            self.assertNotIn("...", m1_title)
+            m1_text = conv.extract_node_text(doc1, "fact:M1")
+            for needle in (
+                "Qwen3.6-35B-A3B",
+                "UD-IQ2_M",
+                "74.52",
+                "CONFIRMED (two invocations, zero regression)",
+                "ggml-hip.dll 8E7D9FD1.",
+                "Establishes bandwidth and inference baseline.",
+                "[HIP parity](../evidence/windows/2026-12-01-parity/README.md)",
+                "2026-12-01",
+                "2026-11-15",
+                "lab-unit-a",
+            ):
+                self.assertIn(needle, m1_text)
+
+            # Verify structured RELT carries date, date_from, source, and CITES evidence.
+            m1_rel_tails = {
+                (tc.REL_TYPE_NAMES[doc1.relations.rel_type[i]], doc1.symbols[doc1.relations.tail_id[i]])
+                for i in range(len(doc1.relations.head_node))
+                if doc1.relations.head_node[i] == m1_node.node_id and not doc1.relations.tail_is_node[i]
+            }
+            self.assertIn(("RELATED_CONCEPT", "date:2026-12-01"), m1_rel_tails)
+            self.assertIn(("RELATED_CONCEPT", "date_from:2026-11-15"), m1_rel_tails)
+            self.assertIn(("RELATED_CONCEPT", "source:lab-unit-a"), m1_rel_tails)
+            self.assertIn(("CITES", "[HIP parity](../evidence/windows/2026-12-01-parity/README.md)"), m1_rel_tails)
+
+            # Verify SEMANTIC_TENSOR profile still preserves full untruncated claim titles with 0 tokens.
+            doc_sem, raw_sem = conv.compile_facts_dir_to_ntkf(
+                tdir, rank=4, max_concepts=32, profile=tc.PROFILE_SEMANTIC_TENSOR
+            )
+            self.assertEqual(tc.encode_tkf(doc_sem), raw_sem)
+            self.assertEqual(doc_sem.profile, tc.PROFILE_SEMANTIC_TENSOR)
+            self.assertEqual(len(doc_sem.tokens), 0)
+            self.assertEqual(conv.extract_node_text(doc_sem, "fact:M1"), f"[CONFIRMED] {long_claim}")
 
             out_file = tdir / "facts.ntkf"
             out_file.write_bytes(raw1)
@@ -81,6 +139,15 @@ class FactsYamlToNtkfTests(unittest.TestCase):
             for bad_mc in (0, -2, tc.MAX_FACT_CONCEPTS + 1, False):
                 with self.assertRaises(ValueError):
                     conv.compile_facts_dir_to_ntkf(tdir, max_concepts=bad_mc)  # type: ignore[arg-type]
+            for bad_prof in (-1, 2, 99, True, False):
+                with self.assertRaises(ValueError):
+                    conv.compile_facts_dir_to_ntkf(tdir, profile=bad_prof)  # type: ignore[arg-type]
+
+            # Duplicate top-level key rejected fail-closed.
+            (tdir / "a.yaml").write_text("area: a\narea: b\nfacts: []\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "duplicate top-level key"):
+                conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=8)
+            (tdir / "a.yaml").write_text("area: a\nfacts: []\n", encoding="utf-8")
 
             # 2. Empty area compiles cleanly with 0 facts and 0 concepts.
             empty_doc, empty_raw = conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=8)
@@ -170,18 +237,156 @@ class FactsYamlToNtkfTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Refusing symlink output"):
                     conv.main(["--facts-dir", str(tdir), "--out", str(out_target)])
 
+    def test_audit_regressions_id_status_keys_state_cr_and_math_tokens(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = pathlib.Path(tmp)
+
+            # 1. Non-canonical / bidi / whitespace / empty fact IDs rejected fail-closed.
+            for bad_id in ('"M1\\u202e"', '"M1 "', '"   \\u202e  "', '""'):
+                (tdir / "a.yaml").write_text(
+                    f"area: a\nfacts:\n  - id: {bad_id}\n    status: CONFIRMED\n    claim: \"x\"\n    edges: []\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(ValueError, "invalid or non-canonical fact id"):
+                    conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=8)
+
+            # 2. Leading-underscore fact keys rejected fail-closed (never silently dropped).
+            (tdir / "a.yaml").write_text(
+                "area: a\nfacts:\n  - id: M1\n    status: CONFIRMED\n    _secret: \"lost\"\n    claim: \"x\"\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "unrecognized or misindented"):
+                conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=8)
+
+            # 3. Duplicate edges: key rejected fail-closed.
+            (tdir / "a.yaml").write_text(
+                "area: a\nfacts:\n"
+                "  - id: M1\n    status: CONFIRMED\n    claim: \"x\"\n"
+                "    edges:\n      - {\"type\": \"uses\", \"to\": \"M2\"}\n"
+                "    edges: []\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "duplicate key 'edges'"):
+                conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=8)
+
+            # 4. facts: state machine rejects facts after 'facts: []', duplicate 'facts:', and metadata after 'facts:'.
+            (tdir / "a.yaml").write_text(
+                "area: a\nfacts: []\n  - id: M1\n    status: CONFIRMED\n    claim: \"x\"\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "fact entry not allowed"):
+                conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=8)
+
+            (tdir / "a.yaml").write_text(
+                "area: a\nfacts:\n  - id: M1\n    status: CONFIRMED\n    claim: \"x\"\nfacts:\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "duplicate or misplaced"):
+                conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=8)
+
+            (tdir / "a.yaml").write_text(
+                "area: a\nfacts:\ntitle: \"late\"\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "unrecognized or misindented"):
+                conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=8)
+
+            # 5. Invalid JSON scalar and lone UTF-16 surrogate rejected cleanly with line context.
+            (tdir / "a.yaml").write_text(
+                "area: a\nfacts:\n  - id: M1\n    claim: \"unterminated\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, r"a\.yaml:4: invalid quoted scalar"):
+                conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=8)
+
+            (tdir / "a.yaml").write_text(
+                "area: a\nfacts:\n  - id: M1\n    claim: \"\\ud800\"\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, r"a\.yaml:4:.*surrogate"):
+                conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=8)
+
+            # 6. Status bidi/whitespace normalization (no duplicate FACT concept_sym_ids or KOBJ/NODE mismatch),
+            #    bare \r separation, forbidden-only area title fallback, area order + lowercase bool in TOKS.
+            (tdir / "a.yaml").write_text(
+                "area: a\n"
+                "order: 3\n"
+                "title: \"\\u202e\"\n"
+                "facts:\n"
+                "  - id: M1\n    status: \"CONFIRMED\"\n    claim: \"hello\\rworld\"\n    verified: true\n    edges: []\n"
+                "  - id: M2\n    status: \"CONFIRMED\\u202e\"\n    claim: \"second confirmed\"\n    verified: false\n    edges: []\n"
+                "  - id: M3\n    status: \"CONFIRMED \"\n    claim: \"third confirmed\"\n    edges: []\n",
+                encoding="utf-8",
+            )
+            doc, raw = conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=32)
+            self.assertEqual(tc.encode_tkf(doc), raw)
+            self.assertEqual(doc.knowledge_records[0].statement["confirmed"], 3)
+            self.assertEqual(len(doc.factor.concept_sym_ids), len(set(doc.factor.concept_sym_ids)))
+            area_node = next(nd for nd in doc.nodes if doc.symbols[nd.label_sym_id] == "area:a")
+            self.assertEqual(doc.symbols[area_node.title_sym_id], "Facts area: a")
+            self.assertIn("[order] 3", conv.extract_node_text(doc, "area:a"))
+            m1_txt = conv.extract_node_text(doc, "fact:M1")
+            self.assertIn("hello world", m1_txt)
+            self.assertIn("[verified] true", m1_txt)
+            self.assertIn("[verified] false", conv.extract_node_text(doc, "fact:M2"))
+
+            # 7. extract_node_text handles TOKEN_MATH_BIT safely without IndexError.
+            math_doc = tc.TKFDocument(
+                artifacts=[],
+                symbols=["lbl", "prefix", "x"],
+                nodes=[
+                    tc.NodeRec(0, 0, tc.NODE_FLAG_HAS_LABEL | tc.NODE_FLAG_HAS_MATH_AST, 0, tc.NONE_U32, 0, 0, tc.NONE_U32, 0, 0, 0, 2, 0, 1),
+                ],
+                tokens=[1, tc.TOKEN_MATH_BIT | 0],
+                math_exprs=[tc.MathExprRec(0, 0, 0, 0, 0, 0, 1, tc.NONE_U32, 1)],
+                mast_nodes=[tc.MastNodeRec(1, 0, 0, tc.NONE_U32, 2)],
+                edges=tc.EdgeCSR(1, (0, 0), (), (), ()),
+                hyperedges=tc.HypergraphRec((), (), (0,), (), ()),
+                sym_matrix=tc.SymMatrixCSR(1, 3, (0, 0), (), ()),
+                features=[0.0] * tc.FEAT_DIMS,
+                coverage=[],
+                profile=tc.PROFILE_VERBATIM,
+            )
+            self.assertEqual(conv.extract_node_text(math_doc, "lbl"), "prefix <MATH#0>")
+
     def test_bundled_amdgpu_wddm_facts_container_verifies_and_queries(self):
         bundled = ROOT / "examples" / "amdgpu-wddm-facts.ntkf"
         self.assertTrue(bundled.is_file(), f"missing {bundled}")
         raw = bundled.read_bytes()
         doc = tc.decode_tkf(raw)
         self.assertEqual(tc.encode_tkf(doc), raw)
+        self.assertEqual(doc.profile, tc.PROFILE_VERBATIM)
         self.assertTrue(doc.embed_boot)
         self.assertEqual(len(doc.artifacts), 8)
         self.assertGreaterEqual(len(doc.nodes), 900)
+        self.assertGreater(len(doc.tokens), 100_000)
         self.assertGreaterEqual(len(doc.edges.dst), 1400)
         self.assertEqual(len(doc.edge_roles), len(doc.edges.dst))
         self.assertEqual(len(doc.knowledge_records), 1)
+        self.assertEqual(doc.knowledge_records[0].metadata["truncated_claims"], 0)
+        self.assertEqual(doc.knowledge_records[0].metadata["tokens_total"], len(doc.tokens))
+
+        # Regression check: zero 200-char '...' claim truncations, and full M933 payload preserved.
+        fact_nodes = [nd for nd in doc.nodes if nd.depth == 2]
+        self.assertGreaterEqual(len(fact_nodes), 900)
+        for nd in fact_nodes:
+            self.assertGreater(nd.tok_len, 0)
+            title = doc.symbols[nd.title_sym_id]
+            self.assertFalse(title.endswith("..."), f"Truncated title detected on {doc.symbols[nd.label_sym_id]}")
+        m933_text = conv.extract_node_text(doc, "fact:M933")
+        for needle in (
+            "Qwen3.6-35B-A3B",
+            "UD-IQ2_M",
+            "74.52",
+            "74.48",
+            "ggml-hip.dll",
+            "8E7D9FD1",
+            "4894 of 4894",
+            "2026-10-31",
+            "[HIP llama.cpp parity]",
+        ):
+            self.assertIn(needle, m933_text)
+
         with me.MmapTKF(bundled) as mm:
             cone = mm.cone_zero_copy("fact:M934", max_depth=3)
             self.assertGreaterEqual(len(cone["cone_nodes"]), 2)
