@@ -105,7 +105,6 @@ class QuantitiesTests(unittest.TestCase):
             {"num": True, "den": 1},
             {"num": 1.0, "den": 1},
             {"num": 1, "den": 2, "extra": 3},
-            {"num": 1 << 50000, "den": 1 << 50000},
             "\u0661\u0662.\u0665",
             "\u0661/1\u0660",
             " 74.52",
@@ -117,6 +116,9 @@ class QuantitiesTests(unittest.TestCase):
         for bad in bad_inputs:
             with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
                 qmod.parse_exact_rational(bad)
+        # Pre-reduction bit-length guard on huge integers (tested separately to avoid repr() >4300-digit limit).
+        with self.assertRaisesRegex(ValueError, "MAX_RATIONAL_BITS"):
+            qmod.parse_exact_rational({"num": 1 << 50000, "den": 1 << 50000})
 
     def test_quantity_record_validation_and_adversarial_rejections(self):
         good = qmod.QuantityRecord.from_raw(
