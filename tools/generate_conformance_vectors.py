@@ -1492,8 +1492,8 @@ def generate_all(out_dir: pathlib.Path) -> dict:
         "Undefined bit in ARTS.flags",
     )
 
-    # Record expected digests of the 3 bundled monographs in examples/
-    for name in ("openai-sac-atg.ntkf", "nagi-npt-cqa.ntkf", "nagi-tkf-discoveries.ntkf"):
+    # Record expected digests of the bundled monographs and of the exact Lean sources in examples/
+    for name in ("openai-sac-atg.ntkf", "nagi-npt-cqa.ntkf", "nagi-tkf-discoveries.ntkf", "lean41.ntkf"):
         p = REPO_ROOT / "examples" / name
         raw = p.read_bytes()
         doc = tc.decode_tkf(raw)

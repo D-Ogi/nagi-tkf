@@ -119,6 +119,19 @@ class TestExactLeanArtifacts(unittest.TestCase):
         self.assertEqual([tc.exact_artifact_bytes(got, a) for a in (1, 2)], [b"ac", b"b"])
 
 
+class TestBundledLeanStatements(unittest.TestCase):
+    def test_sources_come_back(self) -> None:
+        raw = (_REPO_ROOT / "examples" / "lean41.ntkf").read_bytes()
+        doc = tc.decode_tkf(raw)
+        self.assertEqual(tc.encode_tkf(doc), raw)
+        exact = tc.exact_artifact_ids(doc)
+        self.assertEqual(len(exact), 41)
+        for art_id in exact:
+            text = tc.exact_artifact_bytes(doc, art_id).decode("utf-8")
+            self.assertIn("\n  ", text)  # the layout is there, not only the words
+            self.assertIn("Statement", text)
+
+
 class TestNoProofClaimOnLean(unittest.TestCase):
     """Node 0 is TeX, nodes 1 to 3 are Lean; the same structure without a Lean node is valid."""
 

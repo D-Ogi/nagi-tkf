@@ -387,6 +387,7 @@ class TestBootSchemaAndSecurity(unittest.TestCase):
             REPO_ROOT / "examples" / "openai-sac-atg.ntkf",
             REPO_ROOT / "examples" / "nagi-npt-cqa.ntkf",
             REPO_ROOT / "examples" / "nagi-tkf-discoveries.ntkf",
+            REPO_ROOT / "examples" / "lean41.ntkf",
             REPO_ROOT / "conformance" / "valid" / "pos_01_minimal_semantic.ntkf",
             REPO_ROOT / "conformance" / "valid" / "pos_02_verbatim_all_13_rules.ntkf",
         ]
