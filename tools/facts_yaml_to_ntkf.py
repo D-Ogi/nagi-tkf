@@ -1,0 +1,760 @@
+#!/usr/bin/env python3
+"""Compile a structured hardware/driver facts YAML graph (docs/facts/data/*.yaml)
+into a self-verifying, zero-copy NAGI-TKF v1-rc1 (.ntkf) epistemic memory container.
+
+Pure Python standard library only. Deterministic output (bit-identical across runs).
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import hashlib
+import json
+import math
+import pathlib
+import re
+import sys
+from typing import Any, Dict, List, Sequence, Set, Tuple
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from nagi_tkf import algebra_bridge as ab  # noqa: E402
+from nagi_tkf import core as tc  # noqa: E402
+from nagi_tkf import epistemic_kernel as ek  # noqa: E402
+from nagi_tkf import tensor_factor as tf  # noqa: E402
+
+_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{1,47}")
+_STOPWORDS = frozenset({
+    "to", "of", "in", "on", "at", "by", "is", "as", "be", "an", "or", "if",
+    "it", "no", "up", "do", "so", "we", "us", "he", "my", "holds", "hold",
+    "the", "and", "for", "with", "that", "from", "this", "are", "was", "were",
+    "not", "but", "into", "over", "under", "when", "then", "only", "also", "all",
+    "each", "same", "more", "less", "than", "after", "before", "both", "one",
+    "two", "three", "none", "true", "false", "its", "has", "have", "had", "can",
+    "may", "does", "did", "without", "while", "where", "which", "used", "using",
+    "uses", "run", "runs", "set", "sets", "new", "old", "per", "via", "see",
+    "non", "still", "first", "last", "other", "unit", "path", "file", "files",
+    "line", "lines", "test", "tests", "pass", "passed", "fail", "failed", "zero",
+    "high", "low", "full", "size", "byte", "bytes", "data", "own", "exactly",
+    "above", "below", "between", "through", "about", "there", "their", "them",
+    "they", "been", "being", "will", "would", "could", "should", "must", "never",
+    "always", "every", "any", "some", "such", "most", "much", "very", "just",
+    "even", "well", "back", "next", "here", "now", "how", "why", "what", "who",
+})
+
+_SUBSYSTEM_HUBS = (
+    "gfx1013",
+    "oberon",
+    "dpm",
+    "vram",
+    "dcn",
+    "radv",
+    "vkd3d",
+    "dxvk",
+    "hlk",
+    "smu",
+    "psp",
+    "sdma",
+    "vidmm",
+    "d3d12",
+    "d3d11",
+    "vulkan",
+    "wddm",
+    "hdr10",
+    "vrr",
+    "dsc",
+)
+
+_EDGE_MAP_TABLE: Dict[str, Tuple[str, str, int]] = {
+    "uses": ("REF_DEP", "USES", 3),
+    "supports": ("PROVES", "PROVES", 4),
+    "supersedes": ("SEQ_NEXT", "BOUNDS", 4),
+    "refutes": ("CITES", "CITES", 5),
+}
+
+
+def _strip_forbidden(text: str) -> str:
+    """Remove forbidden bidi overrides and C0/C1/DEL control chars, normalizing ASCII whitespace."""
+    cleaned = "".join(
+        ch for ch in text
+        if ord(ch) not in tc._FORBIDDEN_BIDI_CPS
+        and not (0x7F <= ord(ch) <= 0x9F)
+        and (ord(ch) >= 32 or ch in "\t\n")
+    )
+    return " ".join(cleaned.split())
+
+
+def _scalar(text: str, where: str) -> Any:
+    text = text.strip()
+    if text.startswith('"'):
+        val = json.loads(text)
+        if not isinstance(val, str):
+            raise ValueError(f"{where}: quoted scalar must decode to string")
+        return val
+    if re.fullmatch(r"-?\d+", text):
+        return int(text)
+    if text in ("true", "false"):
+        return text == "true"
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        return text
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", text):
+        return text
+    raise ValueError(f"{where}: unsupported YAML scalar: {text[:40]!r}")
+
+
+def _validate_edge_obj(edge: Any, where: str) -> Dict[str, Any]:
+    if not isinstance(edge, dict):
+        raise ValueError(f"{where}: edge must be a JSON object")
+    etype = edge.get("type")
+    to_id = edge.get("to")
+    if not isinstance(etype, str) or not etype.strip():
+        raise ValueError(f"{where}: edge missing non-empty string 'type'")
+    if etype not in _EDGE_MAP_TABLE:
+        raise ValueError(f"{where}: unknown edge type {etype!r}")
+    if not isinstance(to_id, str) or not to_id.strip():
+        raise ValueError(f"{where}: edge missing non-empty string 'to'")
+    return edge
+
+
+def parse_facts_yaml(path: pathlib.Path) -> Tuple[bytes, List[Dict[str, Any]]]:
+    """Parse one strict-subset facts YAML file safely, recording exact byte spans per fact."""
+    raw = tc.read_bounded_regular_file(path, tc.MAX_FILE_BYTES)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path.name}: file is not valid UTF-8 ({exc})") from exc
+
+    lines = text.splitlines(keepends=True)
+    facts: List[Dict[str, Any]] = []
+    cur: Dict[str, Any] | None = None
+    in_edges = False
+    offset = 0
+
+    for lineno, raw_line in enumerate(lines, 1):
+        line_bytes = len(raw_line.encode("utf-8"))
+        line = raw_line.rstrip("\r\n")
+        where = f"{path.name}:{lineno}"
+        stripped = line.strip()
+        if not stripped or line.startswith("#"):
+            offset += line_bytes
+            continue
+        if line == "facts:" or line == "facts: []":
+            offset += line_bytes
+            continue
+        if cur is None and re.match(r"^(area|order|title|description):", line):
+            _, rest_top = line.split(":", 1)
+            _scalar(rest_top, where)
+            offset += line_bytes
+            continue
+        if line.startswith("  - id: "):
+            if cur is not None:
+                cur["_byte_end"] = offset
+            fid = str(_scalar(line[8:], where))
+            if not fid:
+                raise ValueError(f"{where}: empty fact id")
+            cur = {
+                "id": fid,
+                "edges": [],
+                "_byte_start": offset,
+                "_byte_end": offset + line_bytes,
+            }
+            facts.append(cur)
+            in_edges = False
+        elif line.startswith("      - "):
+            if cur is None or not in_edges:
+                raise ValueError(f"{where}: edge outside an open edges list")
+            try:
+                edge = json.loads(line[8:])
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{where}: edge is not valid JSON ({exc})") from exc
+            cur["edges"].append(_validate_edge_obj(edge, where))
+            cur["_byte_end"] = offset + line_bytes
+        else:
+            m = re.match(r"^    ([a-z_]+):(.*)$", line)
+            if not m or cur is None:
+                raise ValueError(f"{where}: unrecognized or misindented YAML line: {line[:60]!r}")
+            key, rest = m.group(1), m.group(2)
+            if key == "id":
+                raise ValueError(f"{where}: cannot redefine fact 'id'")
+            if key == "edges":
+                rest_s = rest.strip()
+                if rest_s == "":
+                    cur["edges"] = []
+                    in_edges = True
+                elif rest_s == "[]":
+                    cur["edges"] = []
+                    in_edges = False
+                elif rest_s.startswith("["):
+                    try:
+                        inline = json.loads(rest_s)
+                    except json.JSONDecodeError as exc:
+                        raise ValueError(f"{where}: inline edges is not valid JSON ({exc})") from exc
+                    if not isinstance(inline, list):
+                        raise ValueError(f"{where}: inline edges must be a JSON list")
+                    cur["edges"] = [_validate_edge_obj(e, where) for e in inline]
+                    in_edges = False
+                else:
+                    raise ValueError(f"{where}: invalid edges value: {rest_s[:40]!r}")
+            else:
+                if key in cur:
+                    raise ValueError(f"{where}: duplicate key {key!r}")
+                cur[key] = _scalar(rest, where)
+                in_edges = False
+            cur["_byte_end"] = offset + line_bytes
+        offset += line_bytes
+
+    if cur is not None:
+        cur["_byte_end"] = len(raw)
+    return raw, facts
+
+
+def _extract_terms(fact: Dict[str, Any], area_name: str) -> collections.Counter[str]:
+    counts: collections.Counter[str] = collections.Counter()
+    counts[area_name.lower()] += 3
+    status = str(fact.get("status", "")).lower()
+    if status:
+        counts[f"status:{status}"] += 2
+    for field, wt in (("claim", 3), ("status_text", 2), ("detail", 1), ("why", 1)):
+        val = fact.get(field)
+        if not isinstance(val, str):
+            continue
+        for tok in _WORD_RE.findall(val):
+            low = tok.strip(".-_").lower()
+            if len(low) < 2 or len(low) > 40 or low in _STOPWORDS:
+                continue
+            if low.isdigit():
+                continue
+            counts[low] += wt
+    return counts
+
+
+def compile_facts_dir_to_ntkf(
+    facts_dir: pathlib.Path,
+    *,
+    rank: int = 24,
+    max_concepts: int = 384,
+) -> Tuple[tc.TKFDocument, bytes]:
+    """Compile all *.yaml files in facts_dir into a 20-section NAGI-TKF v1-rc1 container."""
+    if isinstance(rank, bool) or not isinstance(rank, int) or not (1 <= rank <= tc.MAX_FACT_RANK):
+        raise ValueError(f"rank must be an integer in 1..{tc.MAX_FACT_RANK}, got {rank!r}")
+    if isinstance(max_concepts, bool) or not isinstance(max_concepts, int) or not (1 <= max_concepts <= tc.MAX_FACT_CONCEPTS):
+        raise ValueError(f"max_concepts must be an integer in 1..{tc.MAX_FACT_CONCEPTS}, got {max_concepts!r}")
+    if facts_dir.is_symlink() or not facts_dir.is_dir():
+        raise ValueError(f"facts_dir must be a regular non-symlink directory: {facts_dir}")
+
+    yaml_files = sorted(facts_dir.glob("*.yaml"))
+    if not yaml_files:
+        raise ValueError(f"No *.yaml files found in {facts_dir}")
+    if len(yaml_files) > tc.MAX_ARTIFACTS:
+        raise ValueError(f"Too many YAML files ({len(yaml_files)} > MAX_ARTIFACTS={tc.MAX_ARTIFACTS})")
+
+    # Deterministic symbol collection, finalized in canonical UTF-8 byte order
+    sym_set: Set[str] = set()
+
+    def intern(s: str) -> None:
+        sym_set.add(_strip_forbidden(s))
+
+    art_records_raw: List[Tuple[int, str, bytes]] = []
+    area_entries: List[Tuple[int, str, bytes, List[Dict[str, Any]]]] = []
+    for aid, path in enumerate(yaml_files):
+        if path.is_symlink():
+            raise ValueError(f"Refusing symlink input file: {path.name}")
+        tc.validate_artifact_name(path.name)
+        raw_bytes, facts = parse_facts_yaml(path)
+        area_name = path.stem
+        intern(path.name)
+        art_records_raw.append((aid, path.name, raw_bytes))
+        area_entries.append((aid, area_name, raw_bytes, facts))
+
+    # Build nodes: 0 = ROOT, 1..A = area SECTIONs, A+1.. = fact nodes
+    draft_nodes: List[Dict[str, Any]] = []
+    fact_id_to_node: Dict[str, int] = {}
+    fact_meta_by_node: Dict[int, Tuple[int, str, Dict[str, Any]]] = {}
+
+    root_label = "doc:amdgpu-wddm-facts"
+    root_title = "Nagi (amdgpu-wddm) Verified Hardware and Driver Facts Graph"
+    draft_nodes.append({
+        "node_id": 0,
+        "kind": tc.NODE_KIND_BY_NAME["ROOT"],
+        "flags": tc.NODE_FLAG_HAS_LABEL,
+        "depth": 0,
+        "parent_id": tc.NONE_U32,
+        "label": root_label,
+        "title": root_title,
+        "art_id": tc.NONE_U32,
+        "src_start": 0,
+        "src_end": 0,
+    })
+
+    area_node_ids: Dict[str, int] = {}
+    area_fact_nodes: Dict[str, List[int]] = {}
+    for aid, area_name, raw_bytes, _ in area_entries:
+        nid = len(draft_nodes)
+        area_node_ids[area_name] = nid
+        area_fact_nodes[area_name] = []
+        draft_nodes.append({
+            "node_id": nid,
+            "kind": tc.NODE_KIND_BY_NAME["SECTION"],
+            "flags": tc.NODE_FLAG_HAS_LABEL,
+            "depth": 1,
+            "parent_id": 0,
+            "label": f"area:{area_name}",
+            "title": f"Facts area: {area_name}",
+            "art_id": aid,
+            "src_start": 0,
+            "src_end": len(raw_bytes),
+        })
+
+    status_counts: collections.Counter[str] = collections.Counter()
+    edge_type_counts: collections.Counter[str] = collections.Counter()
+
+    for aid, area_name, _, facts in area_entries:
+        parent_nid = area_node_ids[area_name]
+        for fact in facts:
+            fid = str(fact["id"])
+            if fid in fact_id_to_node:
+                raise ValueError(f"Duplicate fact id: {fid!r}")
+            status = str(fact.get("status", "HYPOTHESIS"))
+            status_counts[status] += 1
+            claim = _strip_forbidden(str(fact.get("claim", "")))
+            if len(claim) > 200:
+                claim = claim[:197] + "..."
+            if status == "CONFIRMED":
+                kind = tc.NODE_KIND_BY_NAME["THEOREM"]
+                flags = tc.NODE_FLAG_HAS_LABEL | tc.NODE_FLAG_PROVED
+            elif status == "MEASURED":
+                kind = tc.NODE_KIND_BY_NAME["PROPOSITION"]
+                flags = tc.NODE_FLAG_HAS_LABEL | tc.NODE_FLAG_PROVED
+            elif status == "REFUTED":
+                kind = tc.NODE_KIND_BY_NAME["EXAMPLE"]
+                flags = tc.NODE_FLAG_HAS_LABEL
+            else:
+                kind = tc.NODE_KIND_BY_NAME["REMARK"]
+                flags = tc.NODE_FLAG_HAS_LABEL
+
+            nid = len(draft_nodes)
+            fact_id_to_node[fid] = nid
+            fact_meta_by_node[nid] = (aid, area_name, fact)
+            area_fact_nodes[area_name].append(nid)
+            draft_nodes.append({
+                "node_id": nid,
+                "kind": kind,
+                "flags": flags,
+                "depth": 2,
+                "parent_id": parent_nid,
+                "label": f"fact:{fid}",
+                "title": f"[{status}] {claim}",
+                "art_id": aid,
+                "src_start": int(fact["_byte_start"]),
+                "src_end": int(fact["_byte_end"]),
+            })
+
+    n_nodes = len(draft_nodes)
+
+    # Directed edges (deduplicated & canonically sorted per src by (dst, etype))
+    edge_map: Dict[Tuple[int, int, int], int] = {}
+
+    def add_edge(src: int, dst: int, etype_name: str, weight: int = 1) -> None:
+        if src == dst:
+            return
+        et = tc.EDGE_TYPE_BY_NAME[etype_name]
+        key = (src, dst, et)
+        edge_map[key] = max(edge_map.get(key, 0), min(weight, 0xFFFF))
+
+    for nd in draft_nodes:
+        if nd["parent_id"] != tc.NONE_U32:
+            add_edge(nd["parent_id"], nd["node_id"], "CONTAINS", 1)
+
+    raw_rels: Dict[Tuple[int, int, bool, Any, int], int] = {}
+
+    def add_rel(head: int, rtype_name: str, tail_is_node: bool, tail_obj: Any, scope: int, wt: int = 1) -> None:
+        rt = tc.REL_TYPE_BY_NAME[rtype_name]
+        norm_tail = int(tail_obj) if tail_is_node else _strip_forbidden(str(tail_obj))
+        key = (head, rt, tail_is_node, norm_tail, scope)
+        raw_rels[key] = max(raw_rels.get(key, 0), min(wt, 0xFFFF))
+
+    unresolved_by_art = [0] * len(art_records_raw)
+    ref_in_deg = [0] * n_nodes
+    ref_out_deg = [0] * n_nodes
+    ref_adj_out: List[List[int]] = [[] for _ in range(n_nodes)]
+    seen_fact_edges: Set[Tuple[int, int, str]] = set()
+
+    for nid, (aid, area_name, fact) in fact_meta_by_node.items():
+        scope_nid = area_node_ids[area_name]
+        status = str(fact.get("status", "HYPOTHESIS"))
+        add_rel(nid, "RELATED_CONCEPT", False, f"status:{status}", scope_nid, 2)
+        add_rel(nid, "RELATED_CONCEPT", False, f"area:{area_name}", scope_nid, 2)
+        for edge in fact.get("edges", []):
+            etype = str(edge["type"])
+            to_id = str(edge["to"])
+            if to_id not in fact_id_to_node:
+                unresolved_by_art[aid] += 1
+                continue
+            dst_nid = fact_id_to_node[to_id]
+            if dst_nid == nid:
+                raise ValueError(f"Self-edge on fact {fact['id']!r} (type={etype!r})")
+            edge_key = (nid, dst_nid, etype)
+            if edge_key in seen_fact_edges:
+                continue
+            seen_fact_edges.add(edge_key)
+            edge_type_counts[etype] += 1
+            e_name, r_name, wt = _EDGE_MAP_TABLE[etype]
+            add_edge(nid, dst_nid, e_name, wt)
+            add_rel(nid, r_name, True, dst_nid, scope_nid, wt)
+
+    # Finalize forward ECSR
+    buckets: List[List[Tuple[int, int, int]]] = [[] for _ in range(n_nodes)]
+    for (src, dst, et), wt in edge_map.items():
+        buckets[src].append((dst, et, wt))
+    e_indptr = [0]
+    e_dst: List[int] = []
+    e_etype: List[int] = []
+    e_weight: List[int] = []
+    for src in range(n_nodes):
+        b = buckets[src]
+        b.sort()
+        for dst, et, wt in b:
+            e_dst.append(dst)
+            e_etype.append(et)
+            e_weight.append(wt)
+            if et != tc.EDGE_TYPE_BY_NAME["CONTAINS"]:
+                ref_out_deg[src] += 1
+                ref_in_deg[dst] += 1
+                ref_adj_out[src].append(dst)
+        e_indptr.append(len(e_dst))
+    edges = tc.EdgeCSR(n_nodes, tuple(e_indptr), tuple(e_dst), tuple(e_etype), tuple(e_weight))
+
+    # Extract node terms and build top concepts for SMTX + FACT
+    node_terms: List[collections.Counter[str]] = [collections.Counter() for _ in range(n_nodes)]
+    doc_freq: collections.Counter[str] = collections.Counter()
+    total_term_weight: collections.Counter[str] = collections.Counter()
+
+    for nid, (_, area_name, fact) in fact_meta_by_node.items():
+        terms = _extract_terms(fact, area_name)
+        node_terms[nid] = terms
+        for term, cnt in terms.items():
+            doc_freq[term] += 1
+            total_term_weight[term] += cnt
+
+    for area_name, nid in area_node_ids.items():
+        node_terms[nid][area_name.lower()] = 5
+    node_terms[0]["amdgpu-wddm"] = 5
+
+    # Select up to max_concepts informative terms (guaranteed subsystem hubs first, then top df >= 2)
+    guaranteed = [h for h in _SUBSYSTEM_HUBS if doc_freq.get(h, 0) >= 1]
+    guaranteed_set = set(guaranteed)
+    candidates = [
+        (term, total_term_weight[term], doc_freq[term])
+        for term in doc_freq
+        if term not in guaranteed_set and doc_freq[term] >= 2
+    ]
+    candidates.sort(key=lambda item: (-item[1], -item[2], item[0]))
+    selected_concepts = (guaranteed + [t for t, _, _ in candidates])[:max_concepts]
+    selected_concepts_set: Set[str] = set(selected_concepts)
+
+    for nid, (_, area_name, _) in fact_meta_by_node.items():
+        scope_nid = area_node_ids[area_name]
+        top_local = sorted(
+            ((cnt, term) for term, cnt in node_terms[nid].items() if term in selected_concepts_set and not term.startswith("status:")),
+            reverse=True,
+        )[:6]
+        for cnt, term in top_local:
+            add_rel(nid, "CONTAINS_TERM", False, term, scope_nid, cnt)
+
+    # Intern all node labels/titles, concept symbols, and RELT string tails
+    for nd in draft_nodes:
+        intern(nd["label"])
+        intern(nd["title"])
+    for term in sorted(selected_concepts_set):
+        intern(term)
+    for (_, _, tin, tobj, _) in raw_rels:
+        if not tin:
+            intern(str(tobj))
+
+    # Finalize canonical UTF-8-sorted symbol table
+    sym_list = sorted(sym_set, key=lambda s: s.encode("utf-8"))
+    sym_map = {s: i for i, s in enumerate(sym_list)}
+    n_syms = len(sym_list)
+
+    artifacts = [
+        tc.ArtifactRec(
+            art_id=aid,
+            role=1,  # COMPANION_DOC
+            flags=0,
+            byte_len=len(ab_bytes),
+            sha256=hashlib.sha256(ab_bytes).digest(),
+            name_sym_id=sym_map[aname],
+        )
+        for aid, aname, ab_bytes in art_records_raw
+    ]
+
+    final_nodes = [
+        tc.NodeRec(
+            node_id=nd["node_id"],
+            kind=nd["kind"],
+            flags=nd["flags"],
+            depth=nd["depth"],
+            parent_id=nd["parent_id"],
+            label_sym_id=sym_map[_strip_forbidden(nd["label"])],
+            title_sym_id=sym_map[_strip_forbidden(nd["title"])],
+            art_id=nd["art_id"],
+            src_byte_start=nd["src_start"],
+            src_byte_end=nd["src_end"],
+            tok_offset=0,
+            tok_len=0,
+            math_offset=0,
+            math_len=0,
+        )
+        for nd in draft_nodes
+    ]
+
+    # Build SMTX over selected concepts per node
+    sm_indptr = [0]
+    sm_sym_id: List[int] = []
+    sm_freq: List[int] = []
+    for nid in range(n_nodes):
+        items = sorted(
+            (sym_map[_strip_forbidden(t)], min(cnt, 0xFFFF))
+            for t, cnt in node_terms[nid].items()
+            if t in selected_concepts_set
+        )
+        for sid, cnt in items:
+            sm_sym_id.append(sid)
+            sm_freq.append(cnt)
+        sm_indptr.append(len(sm_sym_id))
+    sym_matrix = tc.SymMatrixCSR(n_nodes, n_syms, tuple(sm_indptr), tuple(sm_sym_id), tuple(sm_freq))
+
+    # Build RELT (strictly sorted & deduplicated)
+    resolved_rels: List[Tuple[int, int, int, int, int, int]] = []
+    for (hn, rt, tin, tobj, sc), wt in raw_rels.items():
+        tid = int(tobj) if tin else sym_map[str(tobj)]
+        sc_sort = 0 if sc == tc.NONE_U32 else sc + 1
+        resolved_rels.append((hn, rt, int(tin), tid, sc_sort, wt))
+    resolved_rels.sort()
+    relations = tc.RelationTensor(
+        head_node=tuple(r[0] for r in resolved_rels),
+        rel_type=tuple(r[1] for r in resolved_rels),
+        tail_is_node=tuple(bool(r[2]) for r in resolved_rels),
+        tail_id=tuple(r[3] for r in resolved_rels),
+        scope_node=tuple(tc.NONE_U32 if r[4] == 0 else (r[4] - 1) for r in resolved_rels),
+        weight=tuple(r[5] for r in resolved_rels),
+    )
+
+    # Build NPT-CQA INT8 spectral concept manifold (FACT)
+    concept_sym_ids = sorted(sym_map[_strip_forbidden(c)] for c in selected_concepts_set)
+    node_term_weights_ids: List[Dict[int, float]] = [
+        {
+            sym_map[_strip_forbidden(c)]: float(cnt)
+            for c, cnt in node_terms[nid].items()
+            if c in selected_concepts_set
+        }
+        for nid in range(n_nodes)
+    ]
+    if concept_sym_ids:
+        factor = tf.build_factor_tensor(
+            num_nodes=n_nodes,
+            node_term_weights=node_term_weights_ids,
+            concept_sym_ids=concept_sym_ids,
+            rank=min(rank, len(concept_sym_ids)),
+            max_residuals=min(32768, tc.MAX_FACT_RESIDUAL),
+            residual_threshold=0.14,
+        )
+    else:
+        factor = tc.FactorTensor(num_nodes=n_nodes)
+
+    # Build HYPE: SECTION_CLUSTER per area + subsystem CONCEPT_HUB hyperedges
+    he_kind: List[int] = []
+    he_head: List[int] = []
+    he_indptr = [0]
+    he_members: List[int] = []
+    he_roles: List[int] = []
+    for _, area_name, _, _ in area_entries:
+        aid_node = area_node_ids[area_name]
+        members = sorted(area_fact_nodes[area_name])
+        if not members:
+            continue
+        he_kind.append(1)  # SECTION_CLUSTER
+        he_head.append(aid_node)
+        for m in members:
+            he_members.append(m)
+            he_roles.append(4)  # MEMBER
+        he_indptr.append(len(he_members))
+    for hub in _SUBSYSTEM_HUBS:
+        hub_members = sorted(nid for nid in fact_meta_by_node if hub in node_terms[nid])
+        if len(hub_members) < 2:
+            continue
+        he_kind.append(2)  # CONCEPT_HUB
+        he_head.append(0)
+        for m in hub_members:
+            he_members.append(m)
+            he_roles.append(4)  # MEMBER
+        he_indptr.append(len(he_members))
+    hyperedges = tc.HypergraphRec(
+        tuple(he_kind), tuple(he_head), tuple(he_indptr), tuple(he_members), tuple(he_roles)
+    )
+
+    # Build FEAT (PageRank + dependency cone size + degrees + byte span)
+    ref_in_list: List[List[int]] = [[] for _ in range(n_nodes)]
+    for src in range(n_nodes):
+        for dst in ref_adj_out[src]:
+            ref_in_list[dst].append(src)
+    pr = [1.0 / max(n_nodes, 1)] * n_nodes
+    damping = 0.85
+    base_pr = (1.0 - damping) / max(n_nodes, 1)
+    for _ in range(25):
+        nxt = [base_pr] * n_nodes
+        for dst in range(n_nodes):
+            s = 0.0
+            for src in ref_in_list[dst]:
+                if ref_out_deg[src] > 0:
+                    s += pr[src] / ref_out_deg[src]
+            nxt[dst] += damping * s
+        pr = nxt
+
+    cone_sizes = [0] * n_nodes
+    for nid in range(n_nodes):
+        seen: Set[int] = {nid}
+        q = collections.deque([nid])
+        while q:
+            cur = q.popleft()
+            for dst in ref_adj_out[cur]:
+                if dst not in seen:
+                    seen.add(dst)
+                    q.append(dst)
+        cone_sizes[nid] = len(seen) - 1
+
+    features: List[float] = []
+    for nid, nd in enumerate(draft_nodes):
+        dist_syms = sm_indptr[nid + 1] - sm_indptr[nid]
+        span = max(0, nd["src_end"] - nd["src_start"])
+        features.extend([
+            float(nd["kind"]),
+            float(nd["depth"]),
+            float(ref_in_deg[nid]),
+            float(ref_out_deg[nid]),
+            float(cone_sizes[nid]),
+            0.0,
+            0.0,
+            0.0,
+            float(dist_syms),
+            0.0,
+            float(pr[nid] * 1000.0),
+            float(math.log2(span + 1.0)),
+        ])
+
+    # Build COVG per source YAML artifact (with per-artifact unresolved_refs)
+    coverage: List[tc.CoverageRec] = []
+    ws_bytes = {9, 10, 13, 32}
+    for aid, _, raw_bytes in art_records_raw:
+        total = len(raw_bytes)
+        mask = bytearray(total)
+        for nd in draft_nodes:
+            if nd["art_id"] == aid and nd["kind"] != tc.NODE_KIND_BY_NAME["ROOT"]:
+                s0 = max(0, min(nd["src_start"], total))
+                s1 = max(s0, min(nd["src_end"], total))
+                mask[s0:s1] = b"\x01" * (s1 - s0)
+        cov_b = sum(mask)
+        nonws = 0
+        cov_nonws = 0
+        for idx, bval in enumerate(raw_bytes):
+            if bval not in ws_bytes:
+                nonws += 1
+                if mask[idx]:
+                    cov_nonws += 1
+        coverage.append(tc.CoverageRec(aid, total, cov_b, nonws, cov_nonws, unresolved_by_art[aid]))
+
+    # Build zero-float epistemic KOBJ summary record verified by epistemic_kernel & Rust verifier
+    total_facts = len(fact_id_to_node)
+    kobj_graph = ek.KnowledgeRecord.from_dict({
+        "record_id": "ax:amdgpu_wddm_facts_graph",
+        "kind": "AXIOM",
+        "title": "amdgpu-wddm verified hardware and driver facts graph",
+        "assumptions": [],
+        "uses": [],
+        "statement": {
+            "domain": "amdgpu_wddm_facts",
+            "areas": len(area_entries),
+            "facts": total_facts,
+            "measured": status_counts.get("MEASURED", 0),
+            "confirmed": status_counts.get("CONFIRMED", 0),
+            "hypothesis": status_counts.get("HYPOTHESIS", 0),
+            "refuted": status_counts.get("REFUTED", 0),
+            "typed_edges": sum(edge_type_counts.values()),
+        },
+        "steps": [],
+        "metadata": {
+            "uses_edges": edge_type_counts.get("uses", 0),
+            "supports_edges": edge_type_counts.get("supports", 0),
+            "supersedes_edges": edge_type_counts.get("supersedes", 0),
+            "refutes_edges": edge_type_counts.get("refutes", 0),
+        },
+    })
+
+    doc = tc.TKFDocument(
+        artifacts=artifacts,
+        symbols=sym_list,
+        nodes=final_nodes,
+        tokens=[],
+        math_exprs=[],
+        mast_nodes=[],
+        edges=edges,
+        hyperedges=hyperedges,
+        sym_matrix=sym_matrix,
+        features=features,
+        coverage=coverage,
+        profile=tc.PROFILE_SEMANTIC_TENSOR,
+        relations=relations,
+        factor=factor,
+        edge_roles=(),
+        knowledge_records=(kobj_graph,),
+        embed_boot=True,
+    )
+    doc.edge_roles = ab.compute_canonical_l2_edge_roles(doc)
+    encoded = tc.encode_tkf(doc)
+    verified = tc.decode_tkf(encoded)
+    return verified, encoded
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--facts-dir", required=True, help="Directory containing docs/facts/data/*.yaml")
+    parser.add_argument("--out", required=True, help="Output .ntkf path")
+    parser.add_argument("--rank", type=int, default=24, help="NPT-CQA spectral manifold rank (default: 24)")
+    parser.add_argument("--max-concepts", type=int, default=384, help="Maximum concept columns (default: 384)")
+    args = parser.parse_args(argv)
+
+    out_path = pathlib.Path(args.out)
+    if out_path.is_symlink():
+        raise ValueError(f"Refusing symlink output path: {out_path}")
+
+    verified, encoded = compile_facts_dir_to_ntkf(
+        pathlib.Path(args.facts_dir),
+        rank=args.rank,
+        max_concepts=args.max_concepts,
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.is_symlink():
+        raise ValueError(f"Refusing symlink output path: {out_path}")
+    out_path.write_bytes(encoded)
+    summary = {
+        "status": "COMPILED_AND_VERIFIED",
+        "out": str(out_path),
+        "bytes": len(encoded),
+        "sha256": hashlib.sha256(encoded).hexdigest(),
+        "root_merkle_sha256": verified.root_merkle_sha256.hex(),
+        "artifacts": len(verified.artifacts),
+        "nodes": len(verified.nodes),
+        "edges": len(verified.edges.dst),
+        "relations": len(verified.relations.head_node),
+        "fact_concepts": verified.factor.num_concepts,
+        "fact_rank": verified.factor.rank,
+        "kobj_count": len(verified.knowledge_records),
+    }
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

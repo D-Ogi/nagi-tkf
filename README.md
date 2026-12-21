@@ -1,6 +1,16 @@
 # NAGI-TKF (`v1-rc1`)
 
-`NAGI-TKF` (Nagi Tensor-Knowledge Format) is an AI-native, zero-copy `mmap`, zero-trust binary tensor-hypergraph and proof-carrying knowledge container. It replaces human-facing prose documents (PDF, Markdown, LaTeX, HTML) with 20 uncompressed, 64-byte aligned binary sections (`BOOT..CERT`) encoding a 0-entropy pinned Page-0 format descriptor (`BOOT`), sparse graphs, exact math ASTs, typed propositions, NPT-CQA INT8 spectral manifolds, typed L2 edge roles (`EROL`), knowledge objects (`KOBJ`), declarative operators (`OPDF`), and independently verifiable step-by-step proofs (`CERT`).
+`NAGI-TKF` (Nagi Tensor-Knowledge Format) is an **external, cumulative, independently verifiable epistemic memory** for AI systems, built as a zero-copy `mmap`, zero-trust binary tensor-hypergraph and proof-carrying knowledge container. Instead of letting knowledge decay across sessions in raw prose logs (PDF, Markdown, LaTeX, HTML), `NAGI-TKF` stores facts, definitions, hypotheses, refutations, declarative operators, and step-by-step proofs in 20 uncompressed, 64-byte aligned binary sections (`BOOT..CERT`) with a 0-entropy pinned Page-0 format descriptor (`BOOT`), sparse dependency graphs (`ECSR`/`RCSR`), exact math ASTs (`MAST`), typed propositions (`RELT`), NPT-CQA INT8 spectral manifolds (`FACT`), typed L2 edge roles (`EROL`), knowledge objects (`KOBJ`), declarative operators (`OPDF`), and independently verifiable proof certificates (`CERT`).
+
+## In Practice: Open-Source AMD GPU Driver Engineering
+
+`NAGI-TKF` is used in practice alongside the open-source Windows 11 AMD GPU driver [D-Ogi/amdgpu-wddm](https://github.com/D-Ogi/amdgpu-wddm) (`gfx1013` / BC-250, PlayStation 5 Oberon, and newer AMD GPUs):
+
+- **Cumulative hardware and driver memory (`examples/amdgpu-wddm-facts.ntkf`):** `tools/facts_yaml_to_ntkf.py` compiles the driver's live evidence-backed facts graph (`8` subsystem areas, `987` facts: `818` measured, `149` confirmed, `15` hypothesis, `5` refuted; `460` typed `uses`/`supports`/`supersedes`/`refutes` edges covering `gfx1013` silicon, WDDM, KMD, DPM, DCN display, RADV, vkd3d-proton, DXVK, and HLK) into a single `580,288 B` zero-copy, verify-before-parse `.ntkf` container with pinned Page-0 `BOOT` and NPT-CQA INT8 spectral indexing.
+- **Microsecond cone queries without context drift:** agents and engineers across sessions query exact prerequisite and refutation cones (`mmap-cone`) or semantic concepts (`semantic-query`) directly from the authenticated container instead of re-reading hundreds of kilobytes of prose or reviving already-refuted hardware hypotheses.
+- **Multilinear profiling and verification discipline:** the same zero-trust, multilinear tensor methodology backs multi-factor driver performance analysis and verifiable engineering claims.
+
+## Core Design and Security Properties
 
 - **Zero executable surface and 0-entropy pinned Page-0 `BOOT`:** no scripts, macros, reflection, XML/YAML, symlinks, or host paths; pure Python stdlib reference implementation (zero third-party runtime dependencies). Optional self-description lives strictly in `section[0]` (`BOOT`, offset `1216`, `0 B` omitted or exact `2,877 B` pinned [schema/nagi-tkf-v1-rc1.boot.json](schema/nagi-tkf-v1-rc1.boot.json) fitting with Header + TOC inside OS Page 0 `[0..4096)`), carrying 0 bits of attacker-controlled prompt-injection entropy.
 - **Zero compression (1.0x) by default:** no decompression bombs in baseline `.ntkf`/`.ntkp`; compactness comes from omitting raw prose in the default `SEMANTIC_TENSOR` profile and exact dynamic $k$-bit packing on cold streams (optional minimal-boot `NTKC v1` compressed transport `.ntkc` is strictly opt-in behind `--allow-compressed`).
@@ -13,6 +23,9 @@ Quickstart:
 python tkf.py verify examples/openai-sac-atg.ntkf
 python tkf.py verify examples/nagi-npt-cqa.ntkf
 python tkf.py verify examples/nagi-tkf-discoveries.ntkf
+python tkf.py verify examples/amdgpu-wddm-facts.ntkf
+python tkf.py semantic-query examples/amdgpu-wddm-facts.ntkf "gfx1013 dpm vram" --top 5
+python tkf.py mmap-cone examples/amdgpu-wddm-facts.ntkf fact:M934 --max-depth 3
 python tkf.py semantic-query examples/openai-sac-atg.ntkf witt --top 5
 python tkf.py mmap-cone examples/openai-sac-atg.ntkf thm:A3 --max-depth 3
 python -m unittest discover -s tests -v
@@ -20,6 +33,7 @@ python -m unittest discover -s tests -v
 # Independent clean-room Rust verifier (pure std, zero external crates)
 cd verifier-rs && cargo test --release
 ./target/release/nagi-tkf-verifier --conformance ../conformance/manifest.json
+./target/release/nagi-tkf-verifier ../examples/amdgpu-wddm-facts.ntkf
 ```
 
 License: PolyForm Noncommercial License 1.0.0 ([LICENSE.md](LICENSE.md)). Formal wire and epistemic specification: [SPEC-NAGI-TKF-v1.md](SPEC-NAGI-TKF-v1.md). Security model: [SECURITY.md](SECURITY.md).
@@ -35,6 +49,7 @@ Every `.ntkf` file in `examples/` is a native 20-section `NAGI-TKF v1-rc1` (`SEM
 | [examples/openai-sac-atg.ntkf](examples/openai-sac-atg.ntkf) | `575,436 B` | `865` / `2,573` | `2` / `0` / `1` | OpenAI 12,282-line adelic tensor geometry monograph (`100.0%` coverage, `0` unresolved refs, `EROL` roles; Apache-2.0, see [THIRD-PARTY.md](THIRD-PARTY.md)) |
 | [examples/nagi-npt-cqa.ntkf](examples/nagi-npt-cqa.ntkf) | `112,863 B` | `77` / `184` | `2` / `0` / `1` | NPT-CQA non-power-of-two conflict-free quantization paper (`100.0%` coverage, `EROL` roles) |
 | [examples/nagi-tkf-discoveries.ntkf](examples/nagi-tkf-discoveries.ntkf) | `300,350 B` | `66` / `165` | `90` / `3` / `123` | Full Theorems A-Z compendium (`docs/NAGI-TKF-COMPENDIUM.tex` + `docs/EPISTEMIC-DISCOVERY-REPORT.md`), all 4 epistemic milestones, declarative operators, Crucial Derivative Experiment, `FINITE_HITTING_SET_CERT` proof repair, and Theorem A3 algebraic core verification |
+| [examples/amdgpu-wddm-facts.ntkf](examples/amdgpu-wddm-facts.ntkf) | `580,288 B` | `996` / `1,455` | `1` / `0` / `0` | Live hardware and driver epistemic memory compiled from [D-Ogi/amdgpu-wddm](https://github.com/D-Ogi/amdgpu-wddm) (`8` YAML areas, `987` facts: `818` measured, `149` confirmed, `15` hypothesis, `5` refuted; `460` typed `uses`/`supports`/`supersedes`/`refutes` edges, `8,262` `RELT` propositions, `384`-concept rank-24 INT8 `FACT` manifold, generated by [tools/facts_yaml_to_ntkf.py](tools/facts_yaml_to_ntkf.py)) |
 | [examples/mistral-422b-rank1-q4-patch.ntkc](examples/mistral-422b-rank1-q4-patch.ntkc) | `2,602 B` | `5,632 x 1,536` | opt-in `NTKC-v1` (`RANS_O0`, `--allow-compressed`) | Lossless bit-exact rank-1 Q4 SVD weight patch (`layers.42.routed_expert_up_proj`, Mistral 422B local test fix): `12 B` minimal micro-boot (`NTKC1:Q4SVD`) + 12-bit Order-0 rANS (`215 B` smaller than `2,817 B` QR v40 `zlib`, `13.75x` smaller than `35,774 B` QR PNG, bit-exact SafeTensors round-trip) |
 
 ---
