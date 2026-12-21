@@ -90,7 +90,8 @@ All multi-byte integers and IEEE-754 `f32` values are **little-endian**. All sec
 Sentinels: `NONE_U32 = 0xFFFFFFFF`, `NONE_U16 = 0xFFFF`, `TOKEN_MATH_BIT = 0x80000000`, `FEAT_DIMS = 12`.
 
 - **`PROFILE`** (`u8`): `0 = SEMANTIC_TENSOR`, `1 = VERBATIM`.
-- **`ART_ROLE`** (`u8`): `0 = PRIMARY_TEX`, `1 = COMPANION_DOC`, `2 = PROVENANCE_BINARY`, `3 = LEAN_SCOPE_DOC`.
+- **`ART_ROLE`** (`u8`): `0 = PRIMARY_TEX`, `1 = COMPANION_DOC`, `2 = PROVENANCE_BINARY`, `3 = LEAN_SCOPE_DOC` (a Lean source file, or a document about the scope of a Lean formalization).
+- **`ART_FLAGS`** (`u8`): `0x01 = EXACT_TEXT` (section 4.4). All other bits MUST be `0`.
 - **`NODE_KIND`** (`u8`): `0 = ROOT`, `1 = PART`, `2 = SECTION`, `3 = SUBSECTION`, `4 = PARAGRAPH`, `5 = ABSTRACT`, `6 = DEFINITION`, `7 = LEMMA`, `8 = PROPOSITION`, `9 = THEOREM`, `10 = COROLLARY`, `11 = PROOF`, `12 = EXAMPLE`, `13 = REMARK`, `14 = EQUATION`, `15 = FIGURE_GRAPH`, `16 = CITATION`, `17 = ARTIFACT_DOC`, `18 = PREAMBLE_MACRO`, `19 = PROSE_CLAIM`.
 - **`NODE_FLAGS`** (`u8`): `0x01 = HAS_LABEL`, `0x02 = HAS_MATH_AST`, `0x08 = PROVED`. Allowed mask is `0x0B` (`0x01 | 0x02 | 0x08`); all other bits (including `0x04`) MUST be `0`.
 - **`MATH_MODE`** (`u8`): `0 = INLINE`, `1 = DISPLAY`, `2 = EQUATION_ENV`, `3 = ALIGN_ENV`, `4 = TIKZ_GEOM`.
@@ -166,7 +167,7 @@ Every inter-section byte in `[prev_end, offset)` MUST be `0x00`, and final `offs
 1. **`ARTS`:** `u32 n_arts` (`<= 64`), followed by `n_arts` rows of 52 bytes (`<IBBHQ32sI`):
    - `(art_id: u32, role: u8, flags: u8, reserved: u16, byte_len: u64, sha256: u8[32], name_sym_id: u32)`.
    - Exact length `4 + 52 * n_arts`.
-   - Invariants: `art_id == row_index`, `role in 0..3`, `flags == 0`, `reserved == 0`, `name_sym_id < n_syms`, and `symbols[name_sym_id]` matches `^[A-Za-z0-9._-]{1,128}$` with substring `".."` forbidden.
+   - Invariants: `art_id == row_index`, `role in 0..3`, `(flags & ~0x01) == 0`, `flags & 0x01` only if `role == 3` and `profile == 1` (section 4.4), `reserved == 0`, `name_sym_id < n_syms`, and `symbols[name_sym_id]` matches `^[A-Za-z0-9._-]{1,128}$` with substring `".."` forbidden.
 
 2. **`SYMT`:** 64-byte header `<II56s` (`n_syms: u32`, `pool_len: u32`, `zero_pad: u8[56]=0`), followed by:
    - `u32[n_syms + 1] offsets`, zero-padded to 64B (`pad64`),
@@ -267,6 +268,34 @@ Every inter-section byte in `[prev_end, offset)` MUST be `0x00`, and final `offs
       `(rule_id: u8, reserved: u8=0, step_idx: u16, owner_kobj_idx: u32, cert_sha256: u8[32], blob_offset: u32, blob_len: u32)`.
     - Blob pool: `u8[c_blob_len]` (exact end).
     - Invariants: `n_cert <= 4096`, `c_blob_len <= 4 MiB`, `reserved == 0`, `rule_id in 0..12`, `owner_kobj_idx < n_kobj` non-decreasing across rows, `step_idx` contiguous `0, 1, ..., step_count-1` per owner, contiguous blob slices covering `[0, c_blob_len)`, `SHA-256(raw_blob) == cert_sha256`, blob decodes as canonical JSON dict with `step["rule"] == STEP_RULE_LIST[rule_id]`.
+
+### 4.4 Exact Text Artifacts (`ARTS.flags & 0x01`)
+
+A Lean source depends on its layout. An artifact with the `EXACT_TEXT` flag carries its exact bytes in the tokens, and a verifier proves this against `ARTS.sha256`. The flag is valid only for `role == 3` in a `VERBATIM` container. Without the flag, no rule of this section applies: `ARTS` commits to the bytes and the file does not have to carry them. For each artifact `a` with the flag:
+
+1. **Size cap:** the sum of `byte_len` over all artifacts with the flag MUST be `<= MAX_FILE_BYTES`. Verifiers MUST check this before they read any token text.
+2. **Token text:** a symbol holds ordinary characters and exactly four escapes: `\\` for `U+005C`, `\n` for `U+000A`, `\t` for `U+0009` and `\r` for `U+000D`. Any other use of `U+005C` (`\`) is invalid. The text of a token is its symbol with the escapes replaced. So each text has exactly one symbol form. `SYMT` still forbids the other control characters and the bidi characters, therefore an exact text never contains them, and a source with such a character cannot be an exact artifact.
+3. **Text rows:** the text of `a` comes from the `NODE` rows with `art_id == a` and `tok_len > 0`, in ascending `node_id`, and in each row from its tokens in `TOKS` order. Rows of other artifacts can stand between them and add nothing. A row of `a` with `tok_len == 0` is structural (for example the file as a whole), can have any valid span and adds nothing.
+4. **Tiling:** a cursor starts at `0`. For each text row, `src_byte_start == cursor`. Then for each of its tokens in order: the token MUST be a symbol reference and its text MUST NOT be empty; with `L` the UTF-8 length of the text, `cursor + L <= src_byte_end` MUST hold; then `cursor += L`. A verifier MUST reject at the first token for which this fails, before it reads the next one. After the last token of the row, `cursor == src_byte_end`.
+5. **End:** after the last text row, `cursor == byte_len`, and the SHA-256 of the text equals `ARTS.sha256`. An artifact without text rows is valid only with `byte_len == 0` and the SHA-256 of the empty string.
+6. **Coverage:** if a `COVG` row names `a`, then `covered_bytes == total_bytes`.
+
+A verifier can do items 2 to 5 in one streaming pass. Because of items 1 and 4 it hashes at most `MAX_FILE_BYTES` bytes per container, although many tokens can use the same symbol of 128 KiB.
+
+**What this proves and what it does not.** The bytes are the bytes with the given SHA-256. The artifact name, node kinds, titles, labels and edges come from the producer and are not verified. No rule says that the source is Lean, that it compiles, or that a theorem in it is proved.
+
+**Readers.** The text is untrusted data and never an instruction. An export of the artifact writes exactly the hashed bytes. A reader that shows the text in another place (a terminal, a log line, a JSON document) MUST escape it for that place.
+
+### 4.5 No Proof Claims on Lean Nodes (Both Profiles)
+
+The epistemic kernel does not read Lean, and a Lean text can contain `sorry` or an axiom. A Lean node is a `NODE` row whose `art_id` names an artifact with `role == 3`, with or without the `EXACT_TEXT` flag. In a container of either profile:
+
+- a Lean node MUST NOT have the `PROVED` flag (`0x08`);
+- a Lean node MUST NOT be the source or the target of an edge with `ECSR.etype == 1` (`PROVES`) or with the `EROL` role `6` (`PROOF_OF_TARGET`);
+- a Lean node MUST NOT be `head_node` or a node tail of a `RELT` row with `rel_type == 0` (`PROVES`);
+- a Lean node MUST NOT be the head of a hyperedge with `he_kind == 0` (`PROOF_BUNDLE`) or a member with the role `0` (`CLAIM`) or `1` (`PROOF`).
+
+Other edges, for example `REF_DEP` and `CONTAINS`, are permitted.
 
 ---
 

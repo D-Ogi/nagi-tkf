@@ -12,6 +12,7 @@ import sys
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from . import core as tc
+from . import lean_source as ls
 from . import tensor_factor as tf
 
 _PROSE_STOPWORDS = frozenset({
@@ -461,6 +462,8 @@ class _DraftNode:
     refs: List[str] = dataclasses.field(default_factory=list)
     cites: List[str] = dataclasses.field(default_factory=list)
     extra_labels: List[str] = dataclasses.field(default_factory=list)
+    # Tokens of a Lean source as symbols (SPEC 4.4); None for a body that the LaTeX tokenizer reads.
+    exact_tokens: Optional[List[str]] = None
 
 
 _ENV_KIND_MAP = {
@@ -516,6 +519,81 @@ def _find_matching_end(text: str, env_name: str, search_start: int) -> Tuple[int
     return n, n
 
 
+@dataclasses.dataclass(frozen=True)
+class _LeanPart:
+    kind: str
+    label: Optional[str]
+    title: str
+    byte_start: int
+    byte_end: int
+    tokens: List[str]
+    refs: List[str]
+
+
+@dataclasses.dataclass
+class _LeanModule:
+    art_id: int
+    name: str
+    raw: bytes
+    source: ls.LeanSource
+    parts: List[_LeanPart] = dataclasses.field(default_factory=list)
+
+    @property
+    def artifact_name(self) -> str:
+        return f"{self.name}.lean"
+
+    @property
+    def file_label(self) -> str:
+        return f"artifact:{self.artifact_name}"
+
+
+def _exact_tokens(text: str) -> List[str]:
+    return [tc.escape_exact_text(piece) for piece in ls.exact_pieces(text)]
+
+
+def _read_lean_modules(root: pathlib.Path, paths: Sequence[str], first_art_id: int) -> List[_LeanModule]:
+    """Read Lean files and lay out their nodes: one part per segment, with labels, byte spans, tokens and refs."""
+    modules: List[_LeanModule] = []
+    texts: List[str] = []
+    for path in paths:
+        relative = pathlib.PurePosixPath(path.replace("\\", "/"))
+        if relative.suffix != ".lean" or relative.is_absolute() or ".." in relative.parts:
+            raise tc.TKFSecurityError(f"Not a relative path of a .lean file: {path!r}")
+        raw = tc.read_bounded_regular_file(root / relative, tc.MAX_FILE_BYTES)
+        try:
+            texts.append(raw.decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            raise tc.TKFSecurityError(f"Lean source is not valid UTF-8: {path!r}") from exc
+        name = ".".join(relative.with_suffix("").parts)
+        modules.append(_LeanModule(first_art_id + len(modules), name, raw, ls.parse_lean_source(texts[-1])))
+
+    sources = {m.name: m.source for m in modules}
+    labels: Dict[Tuple[str, int], str] = {}
+    for module in modules:
+        taken: Set[str] = set()
+        for index, segment in enumerate(module.source.segments):
+            if segment.name is not None and segment.name not in taken:  # a second one with the name gets no label
+                taken.add(segment.name)
+                labels[(module.name, index)] = tc.escape_exact_text(f"lean:{module.name}:{segment.name}")
+    uses = ls.resolve_uses(sources)
+    for module, text in zip(modules, texts):
+        cursor = 0
+        for index, segment in enumerate(module.source.segments):
+            body = text[segment.start : segment.end]
+            size = len(body.encode("utf-8"))
+            module.parts.append(_LeanPart(
+                kind=segment.kind,
+                label=labels.get((module.name, index)),
+                title=tc.escape_exact_text(segment.title),
+                byte_start=cursor,
+                byte_end=cursor + size,
+                tokens=_exact_tokens(body),
+                refs=[labels[target] for target in uses.get((module.name, index), ()) if target in labels],
+            ))
+            cursor += size
+    return modules
+
+
 def compile_openai_paper(
     ref_dir: pathlib.Path,
     profile: int = tc.PROFILE_SEMANTIC_TENSOR,
@@ -526,10 +604,15 @@ def compile_openai_paper(
     readme_title: str = "OpenAI preprint README and BibTeX citation",
     lean_name: Optional[str] = "lean-385.md",
     pdf_name: Optional[str] = "paper.pdf",
+    lean_root: str = ".",
+    lean_sources: Sequence[str] = (),
     knowledge_records: Sequence[Any] = (),
     embed_boot: bool = False,
 ) -> Tuple[tc.TKFDocument, bytes]:
-    """Compile a LaTeX monograph + companion artifacts into 20-section NAGI-TKF v1-rc1."""
+    """Compile a LaTeX monograph + companion artifacts into 20-section NAGI-TKF v1-rc1.
+
+    `lean_sources` are paths of Lean files relative to `ref_dir / lean_root`; `A/B.lean` is the module `A.B`.
+    """
     if profile not in tc.PROFILE_NAMES:
         raise tc.TKFSecurityError(f"Unknown profile: {profile}")
     interner = _SymInterner()
@@ -572,9 +655,13 @@ def compile_openai_paper(
     if pdf_name is not None and pdf_bytes is not None:
         pdf_art_id = len(art_specs)
         art_specs.append((pdf_art_id, 2, pdf_name, pdf_bytes))
+    lean_modules = _read_lean_modules(ref_dir / lean_root, lean_sources, first_art_id=len(art_specs))
+    art_specs += [(m.art_id, tc.ART_ROLE_LEAN, m.artifact_name, m.raw) for m in lean_modules]
     for _, _, aname, _ in art_specs:
         tc.validate_artifact_name(aname)
         interner.add(aname)
+    if len({aname for _, _, aname, _ in art_specs}) != len(art_specs):
+        raise tc.TKFSecurityError("Two artifacts have the same name")
 
     draft_nodes: List[_DraftNode] = []
 
@@ -900,6 +987,21 @@ def compile_openai_paper(
             title="Compiled PDF artifact cryptographic provenance",
         )
         companion_node_ids.add(pdf_node.node_id)
+    for module in lean_modules:
+        file_node = add_draft_node(
+            "ARTIFACT_DOC", root.node_id, 1, module.art_id, 0, len(module.raw), "",
+            label=module.file_label, title=f"Lean source {module.name}",
+        )
+        file_node.exact_tokens = []
+        file_node.refs = [m.file_label for m in lean_modules if m.name in module.source.imports and m is not module]
+        companion_node_ids.add(file_node.node_id)
+        for part in module.parts:
+            part_node = add_draft_node(
+                part.kind, file_node.node_id, 2, module.art_id, part.byte_start, part.byte_end, "",
+                label=part.label, title=part.title,
+            )
+            part_node.exact_tokens = part.tokens
+            part_node.refs = part.refs
 
     # ---- Pass 2: Compile Tokens + Math-ASTs + Collect References/Citations/Symbols ----
     draft_tokens: List[Tuple[bool, str | int]] = []  # (is_math, sym_str_or_expr_id)
@@ -926,6 +1028,13 @@ def compile_openai_paper(
         return eid
 
     for nd in draft_nodes:
+        if nd.exact_tokens is not None:
+            nd.tok_offset, nd.math_offset = len(draft_tokens), len(draft_math)
+            for symbol in nd.exact_tokens:
+                interner.add(symbol)
+                draft_tokens.append((False, symbol))
+            nd.tok_len = len(nd.exact_tokens)
+            continue
         body = nd.raw_body
         if nd.kind != tc.NODE_KIND_BY_NAME["PREAMBLE_MACRO"]:
             raw_refs = re.findall(r"\\(?:eq|page|auto|c|C)?ref\{([^}]+)\}", body)
@@ -999,7 +1108,9 @@ def compile_openai_paper(
     proved_claim_to_proof: Dict[int, int] = {}
     for proof_nid, fallback_claim_nid, explicit_ref in proves_links:
         target_nid = label_to_node.get(explicit_ref, -1) if explicit_ref else fallback_claim_nid
-        if 0 <= target_nid < len(draft_nodes):
+        if 0 <= target_nid < len(draft_nodes) and art_specs[draft_nodes[target_nid].art_id][1] == tc.ART_ROLE_LEAN:
+            draft_nodes[proof_nid].refs.append(explicit_ref)  # SPEC 4.5: no proof claim on a Lean node
+        elif 0 <= target_nid < len(draft_nodes):
             edge_weights[(proof_nid, target_nid, tc.EDGE_TYPE_BY_NAME["PROVES"])] += 1
             draft_nodes[target_nid].flags |= 8  # proved
             proved_claim_to_proof[target_nid] = proof_nid
@@ -1255,11 +1366,12 @@ def compile_openai_paper(
         symbols, sym_map = interner.finalize()
     n_syms = len(symbols)
 
+    exact_ids = {m.art_id for m in lean_modules} if profile == tc.PROFILE_VERBATIM else set()
     artifacts = [
         tc.ArtifactRec(
             art_id=aid,
             role=role,
-            flags=0,
+            flags=tc.ART_FLAG_EXACT_TEXT if aid in exact_ids else 0,
             byte_len=len(ab),
             sha256=hashlib.sha256(ab).digest(),
             name_sym_id=sym_map[aname],
@@ -1477,6 +1589,7 @@ def compile_openai_paper(
         coverage.append(calc_coverage(lean_art_id, lean_bytes, 0))
     if pdf_art_id is not None and pdf_bytes is not None:
         coverage.append(tc.CoverageRec(pdf_art_id, len(pdf_bytes), len(pdf_bytes), len(pdf_bytes), len(pdf_bytes), 0))
+    coverage += [calc_coverage(module.art_id, module.raw, 0) for module in lean_modules]
 
     from . import algebra_bridge as ab
 

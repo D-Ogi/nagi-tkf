@@ -10,7 +10,7 @@
 4. **Zero slack and zero polyglot surface:** Exact file length match, zero inter-section gaps, zero non-zero alignment pad bytes, zero trailing bytes inside any section, zero unknown flags or reserved bits, and exact zero-orphan partitions of `TOKS`, `MATH`, `MAST`, `KOBJ`, `OPDF`, and `CERT`.
 5. **Pre-read and pre-allocation bounds:** Readers reject symlinks and non-regular files (`lstat`/`O_NOFOLLOW`/`fstat`) and cap reads to `MAX_FILE_BYTES` (16 MiB) directly on the file descriptor (TOCTOU-safe). Every table count and bit width is checked against compile-time ceilings before allocation.
 6. **Strictly iterative binary decoding and exact rational proof checking:** Zero recursion in binary decoder, validator, LaTeX AST compiler, and S-expression renderer; linear-time $O(n)$ delimiter scanning (immune to ReDoS); strict zero-float exact rational arithmetic in all proof and tensor verifiers (immune to rounding forgery and `NaN`/`Inf` injection).
-7. **Unicode and terminal hygiene:** `SYMT` rejects all C0 (`U+0000..U+001F`), C1/DEL (`U+007F..U+009F`), and bidirectional override characters (Trojan Source and ANSI terminal escape defense).
+7. **Unicode and terminal hygiene:** `SYMT` rejects all C0 (`U+0000..U+001F`), C1/DEL (`U+007F..U+009F`), and bidirectional override characters (Trojan Source and ANSI terminal escape defense). The escapes of an `EXACT_TEXT` artifact give back only LF, TAB and CR (Section 4.4 of [SPEC-NAGI-TKF-v1.md](SPEC-NAGI-TKF-v1.md)), so an exported Lean source cannot carry these characters either.
 
 ## Indirect Prompt-Injection Defense and the Cold First-Contact Paradox
 

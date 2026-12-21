@@ -43,6 +43,13 @@ pub const MAX_OPDFS: u32 = 128;
 pub const MAX_CERTS: u32 = 4_096;
 pub const MAX_EPISTEMIC_BLOB_BYTES: u32 = 4_194_304;
 
+const ART_ROLE_LEAN: u8 = 3;
+const ART_FLAG_EXACT_TEXT: u8 = 0x01;
+const NODE_FLAG_PROVED: u8 = 0x08;
+const EDGE_TYPE_PROVES: u8 = 1;
+const EDGE_ROLE_PROOF_OF_TARGET: u8 = 6;
+/// SPEC 4.5: the kernel does not read Lean, so no structure says that a Lean node proves or is proved.
+const LEAN_PROOF_CLAIM: &str = "proof claim on a node of a Lean artifact";
 const NONE_U32: u32 = 0xFFFF_FFFF;
 const NONE_U16: u16 = 0xFFFF;
 const FEAT_DIMS: u32 = 12;
@@ -82,6 +89,8 @@ pub struct NtkfVerifySummary {
     pub root_merkle_sha256: String,
     pub profile: &'static str,
     pub embed_boot: bool,
+    /// Names of the artifacts whose exact bytes the tokens carry (SPEC 4.4).
+    pub exact_artifacts: Vec<String>,
     pub kobj_count: usize,
     pub opdf_count: usize,
     pub cert_count: usize,
@@ -440,16 +449,44 @@ fn has_forbidden_symt_char(s: &str) -> bool {
     })
 }
 
+/// Text of a token of an exact artifact (SPEC 4.4): a backslash starts one of exactly four escapes.
+fn unescape_exact_text(symbol: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(symbol.len());
+    let mut chars = symbol.chars();
+    while let Some(ch) = chars.next() {
+        out.push(match ch {
+            '\\' => match chars.next() {
+                Some('\\') => '\\',
+                Some('n') => '\n',
+                Some('t') => '\t',
+                Some('r') => '\r',
+                _ => return Err("invalid escape in exact text symbol".to_string()),
+            },
+            other => other,
+        });
+    }
+    Ok(out)
+}
+
 struct SectionSlice<'a> {
     data: &'a [u8],
 }
 
 struct ArtifactRow {
+    role: u8,
+    exact: bool,
     byte_len: u64,
+    sha256: [u8; 32],
+    name_sym_id: u32,
 }
 
 struct NodeInfo {
     label_sym_id: u32,
+    flags: u8,
+    art_id: Option<usize>,
+    src_byte_start: u32,
+    src_byte_end: u32,
+    tok_len: u32,
 }
 
 struct EcsrData {
@@ -594,7 +631,7 @@ pub fn verify_ntkf_bytes(data: &[u8]) -> Result<NtkfVerifySummary, String> {
     let symbols = parse_symt(sections[2].data)?;
     let n_syms = symbols.len() as u32;
 
-    let artifacts = parse_arts(sections[1].data, &symbols)?;
+    let artifacts = parse_arts(sections[1].data, profile, &symbols)?;
     let n_arts = artifacts.len() as u32;
 
     let (nodes, sum_tok_len, sum_math_len) =
@@ -605,7 +642,15 @@ pub fn verify_ntkf_bytes(data: &[u8]) -> Result<NtkfVerifySummary, String> {
 
     let (n_math, ast_lens, sum_ast_len) = parse_math(sections[6].data, sum_math_len, n_syms)?;
 
-    parse_toks(sections[5].data, profile, sum_tok_len, n_math, n_syms)?;
+    let tokens = parse_toks(sections[5].data, profile, sum_tok_len, n_math, n_syms)?;
+    let exact_artifacts = verify_exact_artifacts(&artifacts, &nodes, &tokens, &symbols)?;
+    let lean: Vec<bool> = nodes
+        .iter()
+        .map(|nd| nd.art_id.is_some_and(|a| artifacts[a].role == ART_ROLE_LEAN))
+        .collect();
+    if nodes.iter().zip(&lean).any(|(nd, &l)| l && (nd.flags & NODE_FLAG_PROVED) != 0) {
+        return Err(LEAN_PROOF_CLAIM.to_string());
+    }
 
     parse_mast(sections[7].data, &ast_lens, sum_ast_len, n_syms)?;
 
@@ -613,13 +658,13 @@ pub fn verify_ntkf_bytes(data: &[u8]) -> Result<NtkfVerifySummary, String> {
     let rcsr = parse_csr_graph(sections[9].data, n_nodes, "RCSR")?;
     verify_rcsr_transpose(&ecsr, &rcsr)?;
 
-    parse_hype(sections[10].data, n_nodes)?;
+    parse_hype(sections[10].data, n_nodes, &lean)?;
     parse_smtx(sections[11].data, n_nodes, n_syms)?;
-    parse_relt(sections[12].data, n_nodes, n_syms)?;
+    parse_relt(sections[12].data, n_nodes, n_syms, &lean)?;
     parse_fact(sections[13].data, n_nodes, n_syms)?;
     parse_feat(sections[14].data, n_nodes)?;
     parse_covg(sections[15].data, &artifacts, n_arts)?;
-    parse_erol(sections[16].data, ecsr.nnz)?;
+    parse_erol(sections[16].data, &ecsr, &lean)?;
 
     // 3. Epistemic sections: KOBJ, OPDF, CERT + full Epistemic Proof Kernel verification.
     let (kobj_count, opdf_count, cert_count, kb_res) =
@@ -629,6 +674,7 @@ pub fn verify_ntkf_bytes(data: &[u8]) -> Result<NtkfVerifySummary, String> {
         root_merkle_sha256: to_hex(&header_merkle),
         profile: profile_name,
         embed_boot,
+        exact_artifacts,
         kobj_count,
         opdf_count,
         cert_count,
@@ -710,7 +756,7 @@ fn parse_symt(buf: &[u8]) -> Result<Vec<String>, String> {
     Ok(symbols)
 }
 
-fn parse_arts(buf: &[u8], symbols: &[String]) -> Result<Vec<ArtifactRow>, String> {
+fn parse_arts(buf: &[u8], profile: u8, symbols: &[String]) -> Result<Vec<ArtifactRow>, String> {
     if buf.len() < 4 {
         return Err("ARTS shorter than 4 bytes".to_string());
     }
@@ -737,8 +783,11 @@ fn parse_arts(buf: &[u8], symbols: &[String]) -> Result<Vec<ArtifactRow>, String
         if role > 3 {
             return Err("ARTS role out of range 0..3".to_string());
         }
-        if flags != 0 || reserved != 0 {
-            return Err("ARTS flags/reserved must be 0".to_string());
+        if (flags & !ART_FLAG_EXACT_TEXT) != 0 || reserved != 0 {
+            return Err("ARTS undefined flag bits or reserved field not 0".to_string());
+        }
+        if flags != 0 && (role != ART_ROLE_LEAN || profile != 1) {
+            return Err("ARTS EXACT_TEXT flag needs the Lean role and the VERBATIM profile".to_string());
         }
         let name = symbols
             .get(name_sym_id as usize)
@@ -746,7 +795,9 @@ fn parse_arts(buf: &[u8], symbols: &[String]) -> Result<Vec<ArtifactRow>, String
         if !is_valid_art_name(name) {
             return Err(format!("ARTS unsafe artifact name '{}'", name));
         }
-        out.push(ArtifactRow { byte_len });
+        let mut sha256 = [0u8; 32];
+        sha256.copy_from_slice(&buf[base + 16..base + 48]);
+        out.push(ArtifactRow { role, exact: flags != 0, byte_len, sha256, name_sym_id });
     }
     Ok(out)
 }
@@ -837,7 +888,14 @@ fn parse_node(
         }
 
         parents.push(parent_id);
-        nodes.push(NodeInfo { label_sym_id });
+        nodes.push(NodeInfo {
+            label_sym_id,
+            flags,
+            art_id: (art_u16 != NONE_U16).then_some(art_u16 as usize),
+            src_byte_start,
+            src_byte_end,
+            tok_len,
+        });
     }
 
     // Strictly iterative acyclicity & depth <= 0xFFFF check.
@@ -933,7 +991,7 @@ fn parse_toks(
     expected_n_toks: u64,
     n_math: u32,
     n_syms: u32,
-) -> Result<(), String> {
+) -> Result<Vec<u32>, String> {
     if buf.len() < 8 {
         return Err("TOKS shorter than 8 bytes".to_string());
     }
@@ -947,7 +1005,7 @@ fn parse_toks(
         return Err("TOKS must be empty in SEMANTIC_TENSOR profile".to_string());
     }
     let vals = unpack_kbit_canonical(&buf[8..], n_toks as usize, k_tok)?;
-    for v in vals {
+    for &v in &vals {
         let id = v >> 1;
         if (v & 1) == 1 {
             if id >= n_math {
@@ -957,7 +1015,72 @@ fn parse_toks(
             return Err("TOKS symbol ref out of bounds".to_string());
         }
     }
-    Ok(())
+    Ok(vals)
+}
+
+/// SPEC 4.4: the tokens of an artifact with the EXACT_TEXT flag carry its bytes. `tokens` are the unpacked TOKS values.
+/// Returns the names of the exact artifacts.
+fn verify_exact_artifacts(
+    artifacts: &[ArtifactRow],
+    nodes: &[NodeInfo],
+    tokens: &[u32],
+    symbols: &[String],
+) -> Result<Vec<String>, String> {
+    let mut total: u64 = 0;
+    for art in artifacts.iter().filter(|a| a.exact) {
+        total = total.saturating_add(art.byte_len);
+    }
+    if total > MAX_FILE_BYTES as u64 {
+        return Err("exact artifacts exceed MAX_FILE_BYTES in total".to_string());
+    }
+
+    let mut texts: Vec<(u64, Sha256)> = artifacts.iter().map(|_| (0, Sha256::new())).collect();
+    let mut chunks: BTreeMap<u32, String> = BTreeMap::new();
+    let mut tok_offset = 0usize;
+    for nd in nodes {
+        let slice = &tokens[tok_offset..tok_offset + nd.tok_len as usize];
+        tok_offset += slice.len();
+        let Some(art_id) = nd.art_id.filter(|&a| artifacts[a].exact && !slice.is_empty()) else {
+            continue;
+        };
+        let (cursor, hash) = &mut texts[art_id];
+        if nd.src_byte_start as u64 != *cursor {
+            return Err("exact artifact NODE rows do not tile the text".to_string());
+        }
+        for &v in slice {
+            if (v & 1) == 1 {
+                return Err("exact artifact has a math token".to_string());
+            }
+            let sid = v >> 1;
+            if !chunks.contains_key(&sid) {
+                chunks.insert(sid, unescape_exact_text(&symbols[sid as usize])?);
+            }
+            let chunk = chunks[&sid].as_bytes();
+            if chunk.is_empty() || *cursor + chunk.len() as u64 > nd.src_byte_end as u64 {
+                return Err("exact artifact tokens do not fit the NODE span".to_string());
+            }
+            *cursor += chunk.len() as u64;
+            hash.update(chunk);
+        }
+        if *cursor != nd.src_byte_end as u64 {
+            return Err("exact artifact tokens do not fill the NODE span".to_string());
+        }
+    }
+
+    let mut names = Vec::new();
+    for (art, (cursor, hash)) in artifacts.iter().zip(texts) {
+        if !art.exact {
+            continue;
+        }
+        if cursor != art.byte_len {
+            return Err("exact artifact tokens do not give byte_len bytes".to_string());
+        }
+        if hash.finalize() != art.sha256 {
+            return Err("exact artifact text SHA-256 mismatch".to_string());
+        }
+        names.push(symbols[art.name_sym_id as usize].clone());
+    }
+    Ok(names)
 }
 
 fn parse_math(
@@ -1280,7 +1403,7 @@ fn verify_rcsr_transpose(ecsr: &EcsrData, rcsr: &EcsrData) -> Result<(), String>
     Ok(())
 }
 
-fn parse_hype(buf: &[u8], n_nodes: u32) -> Result<(), String> {
+fn parse_hype(buf: &[u8], n_nodes: u32, lean: &[bool]) -> Result<(), String> {
     if buf.len() < 8 {
         return Err("HYPE shorter than 8 bytes".to_string());
     }
@@ -1313,6 +1436,9 @@ fn parse_hype(buf: &[u8], n_nodes: u32) -> Result<(), String> {
         if head >= n_nodes {
             return Err("HYPE he_head_node out of bounds".to_string());
         }
+        if he_kind[i] == 0 && lean[head as usize] {
+            return Err(LEAN_PROOF_CLAIM.to_string());
+        }
     }
     pos += nh * 4;
     let mut indptr = Vec::with_capacity(nh + 1);
@@ -1342,6 +1468,9 @@ fn parse_hype(buf: &[u8], n_nodes: u32) -> Result<(), String> {
         if r > 4 {
             return Err("HYPE role out of range 0..4".to_string());
         }
+    }
+    if members.iter().zip(roles).any(|(&m, &r)| r <= 1 && lean[m as usize]) {
+        return Err(LEAN_PROOF_CLAIM.to_string());
     }
 
     let mut seen: HashSet<(u32, u8)> = HashSet::new();
@@ -1470,7 +1599,7 @@ fn parse_smtx(buf: &[u8], n_nodes: u32, n_syms: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_relt(buf: &[u8], n_nodes: u32, n_syms: u32) -> Result<(), String> {
+fn parse_relt(buf: &[u8], n_nodes: u32, n_syms: u32, lean: &[bool]) -> Result<(), String> {
     if buf.len() < 12 {
         return Err("RELT shorter than 12 bytes".to_string());
     }
@@ -1527,6 +1656,9 @@ fn parse_relt(buf: &[u8], n_nodes: u32, n_syms: u32) -> Result<(), String> {
             }
         } else if tail_id >= n_syms {
             return Err("RELT tail sym out of bounds".to_string());
+        }
+        if rt == 0 && (lean[h as usize] || (tail_is_node == 1 && lean[tail_id as usize])) {
+            return Err(LEAN_PROOF_CLAIM.to_string());
         }
         if se != 0 && (se - 1) >= n_nodes {
             return Err("RELT scope_node out of bounds".to_string());
@@ -1796,11 +1928,14 @@ fn parse_covg(buf: &[u8], artifacts: &[ArtifactRow], n_arts: u32) -> Result<(), 
         {
             return Err("COVG coverage bounds violated".to_string());
         }
+        if artifacts[art_id as usize].exact && covered_bytes != total_bytes {
+            return Err("COVG does not cover an exact artifact".to_string());
+        }
     }
     Ok(())
 }
 
-fn parse_erol(buf: &[u8], ecsr_nnz: u32) -> Result<(), String> {
+fn parse_erol(buf: &[u8], ecsr: &EcsrData, lean: &[bool]) -> Result<(), String> {
     if buf.len() < 64 {
         return Err("EROL shorter than 64 bytes".to_string());
     }
@@ -1810,7 +1945,7 @@ fn parse_erol(buf: &[u8], ecsr_nnz: u32) -> Result<(), String> {
     if reserved != 0 {
         return Err("EROL header reserved must be 0".to_string());
     }
-    if n_edges != ecsr_nnz {
+    if n_edges != ecsr.nnz {
         return Err("EROL n_edges != ECSR.nnz".to_string());
     }
     if buf.len() != 64 + (n_edges as usize) {
@@ -1819,6 +1954,14 @@ fn parse_erol(buf: &[u8], ecsr_nnz: u32) -> Result<(), String> {
     for &b in &buf[64..] {
         if b > 6 {
             return Err(format!("EROL invalid edge role enum {}", b));
+        }
+    }
+    for src in 0..ecsr.num_nodes as usize {
+        for k in ecsr.indptr[src] as usize..ecsr.indptr[src + 1] as usize {
+            let claim = ecsr.etype[k] == EDGE_TYPE_PROVES || buf[64 + k] == EDGE_ROLE_PROOF_OF_TARGET;
+            if claim && (lean[src] || lean[ecsr.col[k] as usize]) {
+                return Err(LEAN_PROOF_CLAIM.to_string());
+            }
         }
     }
     Ok(())
@@ -2322,6 +2465,15 @@ mod tests {
         assert!(has_forbidden_symt_char("a\x7fb"));
         assert!(has_forbidden_symt_char("a\u{202E}b"));
         assert!(!has_forbidden_symt_char("valid_symbol-1.0"));
+    }
+
+    #[test]
+    fn exact_text_has_one_symbol_form() {
+        assert_eq!(unescape_exact_text(r"a\\b\n\t\r").unwrap(), "a\\b\n\t\r");
+        assert_eq!(unescape_exact_text(r"\\n").unwrap(), r"\n");
+        for bad in [r"\", r"a\", r"\N", r"\0", r"\u{9}", r"\x09", r"\ ", r"\\\", "\\\u{e9}"] {
+            assert!(unescape_exact_text(bad).is_err(), "{bad:?} must be refused");
+        }
     }
 
     fn build_minimal_ntkf_with_boot(boot_payload: &[u8]) -> Vec<u8> {

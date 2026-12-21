@@ -202,6 +202,60 @@
       "description": "Limit operator hiding function-jet pole in denominator of AFFINE_LAW_PROOF",
       "file_sha256": "27a4097fa11ce80fc4f2ef59b76d084e27b737f7dd00719c462c0b020d823efd",
       "path": "invalid/neg_28_rem_denom_cancellation.ntkf"
+    },
+    {
+      "bytes": 3136,
+      "description": "Lean artifact whose tokens do not carry the white space",
+      "file_sha256": "f2245cb481ab68024e91b396fa1be2a657de4a797e6bf5dff55f4a2b676b47ec",
+      "path": "invalid/neg_29_lean_lost_spaces.ntkf"
+    },
+    {
+      "bytes": 3136,
+      "description": "Lean artifact whose text has the right length and a different SHA-256",
+      "file_sha256": "11b4d9a061d9891df9dc309e76bfd96bdccd71296109f5dcb46ae5b3c52a8e7a",
+      "path": "invalid/neg_30_lean_changed_text.ntkf"
+    },
+    {
+      "bytes": 3136,
+      "description": "Lean artifact with an escape that would bring a terminal control character back",
+      "file_sha256": "efb687516318ae6a8cd4869c12184e74b7edd434d97c2ced4d43d84327b56f43",
+      "path": "invalid/neg_31_lean_bad_escape.ntkf"
+    },
+    {
+      "bytes": 3200,
+      "description": "Lean artifact whose NODE spans overlap although the joined text is right",
+      "file_sha256": "358c2c3b5528fecc30ceec394a6bd82de98ba08b4c450552559f0203afe03879",
+      "path": "invalid/neg_32_lean_overlap.ntkf"
+    },
+    {
+      "bytes": 150592,
+      "description": "Lean artifact whose tokens expand to 8 GiB",
+      "file_sha256": "9ac286c320e23e58d61afe6993520d0028192c997e053ba6d84d41a7bf93a5df",
+      "path": "invalid/neg_33_lean_expansion.ntkf"
+    },
+    {
+      "bytes": 3200,
+      "description": "PROVED flag on a node of a Lean artifact",
+      "file_sha256": "082d8433f792ddc8cffd168292974016933223b0044b1b9feff4f1a2e8ca97ae",
+      "path": "invalid/neg_34_lean_proved.ntkf"
+    },
+    {
+      "bytes": 3200,
+      "description": "EXACT_TEXT flag in a SEMANTIC_TENSOR container, which has no tokens",
+      "file_sha256": "2dc91e3be907185d5e312d7fca35adc9b800176999e567da8ad7a91406640cac",
+      "path": "invalid/neg_35_exact_flag_in_semantic.ntkf"
+    },
+    {
+      "bytes": 3200,
+      "description": "EXACT_TEXT flag on an artifact that does not have the Lean role",
+      "file_sha256": "8b59a3488adb7d7324ff7c63998d9988e7a907811439273909ee5e2b82ae451a",
+      "path": "invalid/neg_36_exact_flag_on_other_role.ntkf"
+    },
+    {
+      "bytes": 3200,
+      "description": "Undefined bit in ARTS.flags",
+      "file_sha256": "5228f2c3d509cf67b9ff1539df73bf594d2a4e2d2d6e616fdf099142617fcff7",
+      "path": "invalid/neg_37_undefined_artifact_flag.ntkf"
     }
   ],
   "invalid_ntkp": [
@@ -241,6 +295,20 @@
       "profile": "VERBATIM",
       "root_merkle_sha256": "8eac829837448d7778c2ce589f4e58cab57986ef0db942cdffc331584d45c936",
       "total_mdl_cost": 274
+    },
+    {
+      "bytes": 3200,
+      "cert_count": 0,
+      "description": "VERBATIM container with a byte-exact Lean artifact: indent, backslash, TAB and CR LF",
+      "embed_boot": false,
+      "file_sha256": "1d019b2010f1450b5a919844c122c65050a5fda6f36a57bded2d5d4ea9d6ad7d",
+      "kb_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "kobj_count": 0,
+      "opdf_count": 0,
+      "path": "valid/pos_04_exact_lean.ntkf",
+      "profile": "VERBATIM",
+      "root_merkle_sha256": "e9746376082fe18193e6e151fa91abd991e4b4180e446052023a02ee5172de00",
+      "total_mdl_cost": 0
     }
   ],
   "valid_ntkp": [

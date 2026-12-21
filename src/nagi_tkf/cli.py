@@ -111,8 +111,15 @@ def _render_token_stream(doc: tc.TKFDocument, nid: int, max_tokens: int) -> Tupl
 
 
 def _render_compact_text(doc: tc.TKFDocument, nid: int, max_tokens: int) -> Tuple[str, bool]:
-    """Compact detokenized view with `<MATH#id>` placeholders (cuts JSON array overhead ~4x)."""
+    """Compact detokenized view with `<MATH#id>` placeholders (cuts JSON array overhead ~4x).
+
+    A node of an exact artifact gives its exact text. The caller prints JSON, which escapes line ends and tabs.
+    """
     nd = doc.nodes[nid]
+    if nd.art_id in tc.exact_artifact_ids(doc):
+        shown = nd.tok_len if max_tokens <= 0 else min(nd.tok_len, max_tokens)
+        ids = doc.tokens[nd.tok_offset : nd.tok_offset + shown]
+        return "".join(tc.unescape_exact_text(doc.symbols[t]) for t in ids), shown < nd.tok_len
     parts: List[str] = []
     limit = nd.tok_len if max_tokens <= 0 else min(nd.tok_len, max_tokens)
     for idx in range(limit):
@@ -135,6 +142,8 @@ def cmd_compile(args: argparse.Namespace) -> None:
         "lean_name": None if args.no_lean else args.lean,
         "pdf_name": None if args.no_pdf else args.pdf,
         "embed_boot": bool(args.embed_boot),
+        "lean_root": args.lean_root,
+        "lean_sources": args.lean_source,
     }
     if args.readme_title is not None:
         kwargs["readme_title"] = args.readme_title
@@ -171,6 +180,30 @@ def cmd_compile(args: argparse.Namespace) -> None:
     }, indent=2))
 
 
+def _exact_artifact_names(doc: tc.TKFDocument) -> List[str]:
+    return [doc.symbols[doc.artifacts[a].name_sym_id] for a in tc.exact_artifact_ids(doc)]
+
+
+def cmd_export_exact(args: argparse.Namespace) -> None:
+    """Write the exact artifacts of a container as files; never overwrites a file."""
+    doc = _load(pathlib.Path(args.file))
+    out_dir = pathlib.Path(args.out)
+    names = _exact_artifact_names(doc)
+    if not names:
+        raise SystemExit("The container carries no exact artifact (compile Lean files with --lean-source and --profile verbatim)")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for art_id, name in zip(tc.exact_artifact_ids(doc), names):
+        data = tc.exact_artifact_bytes(doc, art_id)
+        path = out_dir / name
+        with open(path, "xb") as fh:
+            fh.write(data)
+        if tc.read_bounded_regular_file(path, tc.MAX_FILE_BYTES) != data:  # for example a Windows device name
+            raise tc.TKFSecurityError(f"File does not hold the bytes that were written: {name!r}")
+        rows.append({"file": name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+    print(json.dumps({"status": "OK", "out": str(out_dir), "exact_artifacts": rows}, indent=2))
+
+
 def cmd_verify(args: argparse.Namespace) -> None:
     p = pathlib.Path(args.file)
     raw = tc.read_bounded_regular_file(p, tc.MAX_FILE_BYTES)
@@ -189,6 +222,7 @@ def cmd_verify(args: argparse.Namespace) -> None:
         "file_sha256": hashlib.sha256(raw).hexdigest(),
         "root_merkle_sha256": doc.root_merkle_sha256.hex(),
         "canonical_roundtrip_bit_exact": (re_raw == raw),
+        "exact_artifacts": _exact_artifact_names(doc),
         "nodes": len(doc.nodes),
         "edges": len(doc.edges.dst),
         "erol_edges": len(doc.edge_roles),
@@ -742,10 +776,18 @@ def main(argv: Optional[List[str]] = None) -> None:
     p.add_argument("--readme-title", default=None)
     p.add_argument("--lean", default="lean-385.md")
     p.add_argument("--no-lean", action="store_true")
+    p.add_argument("--lean-source", action="append", default=[], metavar="PATH",
+                   help="Lean file relative to --lean-root (repeatable); VERBATIM keeps its exact bytes")
+    p.add_argument("--lean-root", default=".", help="Lean source root, relative to --ref-dir (default: --ref-dir)")
     p.add_argument("--pdf", default="paper.pdf")
     p.add_argument("--no-pdf", action="store_true")
     p.add_argument("--embed-boot", action="store_true", help="Embed pinned Page-0 CANONICAL_BOOT_V1 descriptor")
     p.set_defaults(func=cmd_compile)
+
+    p = sub.add_parser("export-exact", help="Write the byte-exact artifacts of a VERBATIM container as files")
+    p.add_argument("file")
+    p.add_argument("--out", required=True, metavar="DIR")
+    p.set_defaults(func=cmd_export_exact)
 
     p = sub.add_parser("verify")
     p.add_argument("file")

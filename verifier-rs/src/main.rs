@@ -44,6 +44,8 @@ fn summary_to_json(s: &NtkfVerifySummary) -> JsonValue {
         JsonValue::Int(BigInt::from_usize(s.cert_count)),
     );
     m.insert("kb_sha256".to_string(), JsonValue::Str(s.kb_sha256.clone()));
+    let exact = s.exact_artifacts.iter().cloned().map(JsonValue::Str).collect();
+    m.insert("exact_artifacts".to_string(), JsonValue::Array(exact));
     m.insert(
         "total_mdl_cost".to_string(),
         JsonValue::Int(BigInt::from_usize(s.total_mdl_cost)),

@@ -23,7 +23,7 @@ import pathlib
 import re
 import stat
 import struct
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from . import epistemic_kernel as ek
 
@@ -117,6 +117,8 @@ _FORBIDDEN_BIDI_CPS = frozenset({
 })
 
 # ---- Enumerations ----
+ART_ROLE_LEAN = 3
+ART_FLAG_EXACT_TEXT = 0x01  # SPEC 4.4: the tokens carry the exact bytes; the BOOT descriptor lists no ARTS flags
 ART_ROLE_NAMES = {
     0: "PRIMARY_TEX",
     1: "COMPANION_DOC",
@@ -770,6 +772,32 @@ def validate_symbol_text(s: str) -> bytes:
     return raw
 
 
+# Token text of an exact artifact (SPEC 4.4). SYMT forbids LF, TAB and CR, so a symbol holds an escape for them.
+_EXACT_ESCAPES = {"\\": "\\\\", "\n": "\\n", "\t": "\\t", "\r": "\\r"}
+_EXACT_TEXT_OF = {symbol: ch for ch, symbol in _EXACT_ESCAPES.items()}
+_EXACT_ESCAPED_RE = re.compile(r"[\\\n\t\r]")
+_EXACT_ESCAPE_RE = re.compile(r"\\.?", re.DOTALL)
+
+
+def escape_exact_text(text: str) -> str:
+    """The one symbol form of `text`. Refuses the other characters that SYMT forbids: exact text cannot hold them."""
+    symbol = _EXACT_ESCAPED_RE.sub(lambda m: _EXACT_ESCAPES[m.group()], text)
+    validate_symbol_text(symbol)
+    return symbol
+
+
+def unescape_exact_text(symbol: str) -> str:
+    """Inverse of `escape_exact_text`. A backslash starts one of the four escapes or the symbol is refused."""
+
+    def one(m: "re.Match[str]") -> str:
+        ch = _EXACT_TEXT_OF.get(m.group())
+        if ch is None:
+            raise TKFSecurityError(f"Invalid escape in exact text symbol at character {m.start()}")
+        return ch
+
+    return _EXACT_ESCAPE_RE.sub(one, symbol)
+
+
 def validate_artifact_name(name: str) -> None:
     if not _SAFE_ART_NAME_RE.match(name) or ".." in name:
         raise TKFSecurityError(f"Unsafe artifact name rejected: {name!r}")
@@ -858,8 +886,10 @@ def _validate_document_and_kb(doc: TKFDocument) -> ek.VerifiedKnowledgeBase:
             raise TKFSecurityError(f"ARTS non-canonical art_id {a.art_id} != {i}")
         if a.role not in ART_ROLE_NAMES:
             raise TKFSecurityError(f"ARTS unknown role {a.role}")
-        if a.flags != 0:
-            raise TKFSecurityError(f"ARTS non-zero flags {a.flags}")
+        if a.flags & ~ART_FLAG_EXACT_TEXT:
+            raise TKFSecurityError(f"ARTS undefined flag bits 0x{a.flags:02X}")
+        if a.flags and (a.role != ART_ROLE_LEAN or doc.profile != PROFILE_VERBATIM):
+            raise TKFSecurityError(f"ARTS EXACT_TEXT flag needs the Lean role and the VERBATIM profile (artifact {i})")
         if not isinstance(a.sha256, (bytes, bytearray)) or len(a.sha256) != 32:
             raise TKFSecurityError("ARTS sha256 must be 32 bytes")
         if not (0 <= a.name_sym_id < n_syms):
@@ -962,6 +992,8 @@ def _validate_document_and_kb(doc: TKFDocument) -> ek.VerifiedKnowledgeBase:
         else:
             if not (0 <= t < n_syms):
                 raise TKFSecurityError(f"TOKS sym ref out of range: {t}")
+
+    _validate_exact_artifacts(doc)
 
     # 5. MATH & MAST
     expected_mast_cursor = 0
@@ -1237,6 +1269,8 @@ def _validate_document_and_kb(doc: TKFDocument) -> ek.VerifiedKnowledgeBase:
             raise TKFSecurityError("COVG covered or nonws bytes exceed total_bytes")
         if c.covered_nonws_bytes > c.nonws_bytes or c.covered_nonws_bytes > c.covered_bytes:
             raise TKFSecurityError("COVG covered_nonws_bytes exceeds bounds")
+        if doc.artifacts[c.art_id].flags & ART_FLAG_EXACT_TEXT and c.covered_bytes != c.total_bytes:
+            raise TKFSecurityError(f"COVG does not cover the exact artifact {c.art_id}")
 
     # 13. EROL (L2 edge roles parallel to ECSR)
     if len(doc.edge_roles) != nnz:
@@ -1244,6 +1278,7 @@ def _validate_document_and_kb(doc: TKFDocument) -> ek.VerifiedKnowledgeBase:
     for i, r in enumerate(doc.edge_roles):
         if type(r) is not int or not (0 <= r <= 6):
             raise TKFSecurityError(f"EROL invalid role enum {r!r} at {i}")
+    _validate_no_lean_proof_claim(doc)
 
     # 14. KOBJ / OPDF / CERT (independent zero-trust epistemic proof verification)
     if not isinstance(doc.knowledge_records, (tuple, list)):
@@ -1255,6 +1290,87 @@ def _validate_document_and_kb(doc: TKFDocument) -> ek.VerifiedKnowledgeBase:
     except ek.EpistemicSecurityError as exc:
         raise TKFSecurityError(f"Epistemic proof verification failed: {exc}") from exc
     return verified_kb
+
+
+def exact_artifact_ids(doc: TKFDocument) -> List[int]:
+    """Artifacts whose exact bytes a valid `doc` carries in its tokens (SPEC 4.4)."""
+    return [a.art_id for a in doc.artifacts if a.flags & ART_FLAG_EXACT_TEXT]
+
+
+def _exact_chunks(doc: TKFDocument, art_id: int) -> Iterator[bytes]:
+    """The bytes of one exact artifact, token by token, with the tiling and digest checks of SPEC 4.4.
+
+    The size check comes before each chunk is given, so a caller never gets more than `byte_len` bytes.
+    """
+    art = doc.artifacts[art_id]
+    text_of: Dict[int, bytes] = {}
+    digest = hashlib.sha256()
+    cursor = 0
+    for nd in doc.nodes:
+        if nd.art_id != art_id or nd.tok_len == 0:
+            continue
+        if nd.src_byte_start != cursor:
+            raise TKFSecurityError(
+                f"Exact artifact {art_id}: NODE {nd.node_id} starts at {nd.src_byte_start}, the text is at {cursor}"
+            )
+        for t in doc.tokens[nd.tok_offset : nd.tok_offset + nd.tok_len]:
+            if t & TOKEN_MATH_BIT:
+                raise TKFSecurityError(f"Exact artifact {art_id}: math token in NODE {nd.node_id}")
+            chunk = text_of.get(t)
+            if chunk is None:
+                chunk = text_of[t] = unescape_exact_text(doc.symbols[t]).encode("utf-8")
+            if not chunk or cursor + len(chunk) > nd.src_byte_end:
+                raise TKFSecurityError(f"Exact artifact {art_id}: tokens of NODE {nd.node_id} do not fit its span")
+            cursor += len(chunk)
+            digest.update(chunk)
+            yield chunk
+        if cursor != nd.src_byte_end:
+            raise TKFSecurityError(f"Exact artifact {art_id}: tokens of NODE {nd.node_id} do not fill its span")
+    if cursor != art.byte_len:
+        raise TKFSecurityError(f"Exact artifact {art_id}: tokens give {cursor} bytes of {art.byte_len}")
+    if digest.digest() != bytes(art.sha256):
+        raise TKFSecurityError(f"Exact artifact {art_id}: the text does not have the SHA-256 of ARTS")
+
+
+def exact_artifact_bytes(doc: TKFDocument, art_id: int) -> bytes:
+    """The source bytes of an exact artifact, checked again against its SHA-256."""
+    if art_id not in exact_artifact_ids(doc):
+        raise TKFSecurityError(f"Artifact {art_id} has no exact text in this document")
+    return b"".join(_exact_chunks(doc, art_id))
+
+
+def _validate_exact_artifacts(doc: TKFDocument) -> None:
+    exact = exact_artifact_ids(doc)
+    if sum(doc.artifacts[a].byte_len for a in exact) > MAX_FILE_BYTES:
+        raise TKFSecurityError("Exact artifacts exceed MAX_FILE_BYTES in total")
+    for art_id in exact:
+        for _ in _exact_chunks(doc, art_id):
+            pass
+
+
+def _validate_no_lean_proof_claim(doc: TKFDocument) -> None:
+    """SPEC 4.5: the kernel does not read Lean, so no structure says that a Lean node proves or is proved."""
+    lean = {
+        nd.node_id for nd in doc.nodes
+        if nd.art_id != NONE_U32 and doc.artifacts[nd.art_id].role == ART_ROLE_LEAN
+    }
+    if not lean:
+        return
+    if any(doc.nodes[n].flags & NODE_FLAG_PROVED for n in lean):
+        raise TKFSecurityError("Proof claim on a Lean node: PROVED flag")
+    e, r, h = doc.edges, doc.relations, doc.hyperedges
+    proves, target = EDGE_TYPE_BY_NAME["PROVES"], EDGE_ROLE_ENUM["PROOF_OF_TARGET"]
+    for src in range(e.num_nodes):
+        for k in range(e.indptr[src], e.indptr[src + 1]):
+            if (e.etype[k] == proves or doc.edge_roles[k] == target) and (src in lean or e.dst[k] in lean):
+                raise TKFSecurityError("Proof claim on a Lean node: PROVES or PROOF_OF_TARGET edge")
+    for head, kind, is_node, tail in zip(r.head_node, r.rel_type, r.tail_is_node, r.tail_id):
+        if kind == REL_TYPE_BY_NAME["PROVES"] and (head in lean or (is_node and tail in lean)):
+            raise TKFSecurityError("Proof claim on a Lean node: PROVES relation")
+    if any(kind == 0 and head in lean for kind, head in zip(h.he_kind, h.he_head_node)) or any(
+        role in (0, 1) and member in lean for member, role in zip(h.he_members, h.he_roles)
+    ):
+        raise TKFSecurityError("Proof claim on a Lean node: PROOF_BUNDLE head, CLAIM or PROOF in HYPE")
 
 
 def validate_document(doc: TKFDocument) -> None:

@@ -14,7 +14,7 @@ import pathlib
 import struct
 import sys
 from fractions import Fraction
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
@@ -703,6 +703,64 @@ def _build_all_13_rules_records() -> List[ek.KnowledgeRecord]:
     return recs
 
 
+LeanRow = Tuple[int, int, Sequence[str]]  # span start, span end, token symbols
+LEAN_SOURCE = "def a :=\n  \\x\t1\r\n"
+LEAN_ROWS: Tuple[LeanRow, ...] = (
+    (0, 9, ("def", " ", "a", " ", ":=", "\\n")),
+    (9, 17, ("  ", "\\\\", "x", "\\t", "1", "\\r", "\\n")),
+)
+
+
+def build_lean_doc(
+    source: bytes = LEAN_SOURCE.encode("utf-8"),
+    rows: Sequence[LeanRow] = LEAN_ROWS,
+    *,
+    role: int = tc.ART_ROLE_LEAN,
+    art_flags: int = tc.ART_FLAG_EXACT_TEXT,
+    profile: int = tc.PROFILE_VERBATIM,
+    byte_len: Optional[int] = None,
+    node_flags: int = 0,
+) -> tc.TKFDocument:
+    """One TeX artifact, one Lean artifact, a file row without tokens, then `rows`."""
+    symbols = sorted({"A.lean", "main.tex", *(s for _, _, toks in rows for s in toks)}, key=lambda s: s.encode("utf-8"))
+    sid = {s: i for i, s in enumerate(symbols)}
+    size = len(source) if byte_len is None else byte_len
+    artifacts = [
+        tc.ArtifactRec(0, 0, 0, 5, hashlib.sha256(b"title").digest(), sid["main.tex"]),
+        tc.ArtifactRec(1, role, art_flags, size, hashlib.sha256(source).digest(), sid["A.lean"]),
+    ]
+    none = tc.NONE_U32
+    nodes = [
+        tc.NodeRec(0, 0, 0, 0, none, none, none, 0, 0, 5, 0, 0, 0, 0),
+        tc.NodeRec(1, 17, 0, 1, 0, none, none, 1, 0, min(size, len(source)), 0, 0, 0, 0),
+    ]
+    tokens: List[int] = []
+    for start, end, toks in rows:
+        ids = [sid[s] for s in toks] if profile == tc.PROFILE_VERBATIM else []
+        nodes.append(tc.NodeRec(len(nodes), 6, node_flags, 2, 1, none, none, 1, start, end, len(tokens), len(ids), 0, 0))
+        tokens += ids
+    n = len(nodes)
+    zeros = tuple([0] * (n + 1))
+    return tc.TKFDocument(
+        artifacts=artifacts, symbols=symbols, nodes=nodes, tokens=tokens, math_exprs=[], mast_nodes=[],
+        edges=tc.EdgeCSR(n, zeros, (), (), ()),
+        hyperedges=tc.HypergraphRec((), (), (0,), (), ()),
+        sym_matrix=tc.SymMatrixCSR(n, len(symbols), zeros, (), ()),
+        features=[0.0] * (n * tc.FEAT_DIMS), coverage=[], profile=profile, edge_roles=(),
+    )
+
+
+def _craft_lean(
+    *, role: int = tc.ART_ROLE_LEAN, art_flags: int = tc.ART_FLAG_EXACT_TEXT, **fields: Any
+) -> bytes:
+    """A container that breaks SPEC 4.4 or 4.5: encoded as a companion document, then given `role` and `art_flags`."""
+    raw = tc.encode_tkf(build_lean_doc(role=1, art_flags=0, **fields))
+    off, size, _ = tc.parse_and_verify_header_toc(memoryview(raw))[2][b"ARTS"]
+    arts = bytearray(raw[off : off + size])
+    arts[4 + 52 + 4 : 4 + 52 + 6] = bytes((role, art_flags))  # role and flags of row 1
+    return _reassemble(raw, {b"ARTS": bytes(arts)})
+
+
 def generate_all(out_dir: pathlib.Path) -> dict:
     valid_dir = out_dir / "valid"
     invalid_dir = out_dir / "invalid"
@@ -761,6 +819,12 @@ def generate_all(out_dir: pathlib.Path) -> dict:
         "valid/pos_02_verbatim_all_13_rules.ntkf",
         raw_pos2,
         "VERBATIM container with pinned Page-0 BOOT, duplicate LIDX label, and all 13 STEP_RULE_LIST rules (0..12)",
+    )
+
+    _record_valid_ntkf(
+        "valid/pos_04_exact_lean.ntkf",
+        tc.encode_tkf(build_lean_doc()),
+        "VERBATIM container with a byte-exact Lean artifact: indent, backslash, TAB and CR LF",
     )
 
     pack_raw = tkp.pack_documents([raw_pos1, raw_pos2])
@@ -1379,6 +1443,53 @@ def generate_all(out_dir: pathlib.Path) -> dict:
         "neg_28_rem_denom_cancellation.ntkf",
         _craft_unverified_epistemic(raw_pos1, [rec_rc_op, rec_rc_approx]),
         "Limit operator hiding function-jet pole in denominator of AFFINE_LAW_PROOF",
+    )
+
+    # 29-37. EXACT_TEXT artifacts that are not exact (SPEC 4.4) and a proof claim on a Lean node (SPEC 4.5)
+    _record_invalid_ntkf(
+        "neg_29_lean_lost_spaces.ntkf",
+        _craft_lean(source=b"def a := 1", rows=[(0, 10, ["def", "a", ":=", "1"])]),
+        "Lean artifact whose tokens do not carry the white space",
+    )
+    _record_invalid_ntkf(
+        "neg_30_lean_changed_text.ntkf",
+        _craft_lean(source=b"def a := 1", rows=[(0, 10, ["def", " ", "a", " ", ":=", " ", "2"])]),
+        "Lean artifact whose text has the right length and a different SHA-256",
+    )
+    _record_invalid_ntkf(
+        "neg_31_lean_bad_escape.ntkf",
+        _craft_lean(source=b"a\x1b", rows=[(0, 2, ["a", "\\u{1b}"])]),
+        "Lean artifact with an escape that would bring a terminal control character back",
+    )
+    _record_invalid_ntkf(
+        "neg_32_lean_overlap.ntkf",
+        _craft_lean(source=b"ab", rows=[(0, 1, ["a"]), (0, 1, ["b"])]),
+        "Lean artifact whose NODE spans overlap although the joined text is right",
+    )
+    _record_invalid_ntkf(
+        "neg_33_lean_expansion.ntkf",
+        _craft_lean(source=b"a", rows=[(0, 1, ["a" * tc.MAX_STRING_BYTES] * 65_536)]),
+        "Lean artifact whose tokens expand to 8 GiB",
+    )
+    _record_invalid_ntkf(
+        "neg_34_lean_proved.ntkf",
+        _craft_lean(art_flags=0, node_flags=tc.NODE_FLAG_PROVED),
+        "PROVED flag on a node of a Lean artifact",
+    )
+    _record_invalid_ntkf(
+        "neg_35_exact_flag_in_semantic.ntkf",
+        _craft_lean(profile=tc.PROFILE_SEMANTIC_TENSOR),
+        "EXACT_TEXT flag in a SEMANTIC_TENSOR container, which has no tokens",
+    )
+    _record_invalid_ntkf(
+        "neg_36_exact_flag_on_other_role.ntkf",
+        _craft_lean(role=1),
+        "EXACT_TEXT flag on an artifact that does not have the Lean role",
+    )
+    _record_invalid_ntkf(
+        "neg_37_undefined_artifact_flag.ntkf",
+        _craft_lean(art_flags=0x03),
+        "Undefined bit in ARTS.flags",
     )
 
     # Record expected digests of the 3 bundled monographs in examples/
