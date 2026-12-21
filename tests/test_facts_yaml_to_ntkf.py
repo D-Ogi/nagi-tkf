@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import facts_yaml_to_ntkf as conv  # noqa: E402
 from nagi_tkf import core as tc  # noqa: E402
 from nagi_tkf import mmap_engine as me  # noqa: E402
+from nagi_tkf import quantities as qmod  # noqa: E402
 from nagi_tkf import tensor_factor as tf  # noqa: E402
 
 
@@ -42,6 +43,8 @@ class FactsYamlToNtkfTests(unittest.TestCase):
             "    why: \"Establishes bandwidth and inference baseline.\"\n"
             "    evidence: \"[HIP parity](../evidence/windows/2026-12-01-parity/README.md)\"\n"
             "    edges: []\n"
+            "    measurements:\n"
+            "      - {\"subject\": \"Qwen3.6-35B-A3B UD-IQ2_M\", \"metric\": \"tg64\", \"value\": \"74.52\", \"unit\": \"tok/s\", \"conditions\": {\"backend\": \"HIP\", \"cu\": 40}, \"baseline\": {\"subject\": \"bc250-rocm\", \"value\": \"71.2\"}}\n"
             "  - id: M2\n"
             "    status: MEASURED\n"
             "    date: 2026-12-02\n"
@@ -50,6 +53,7 @@ class FactsYamlToNtkfTests(unittest.TestCase):
             "    edges:\n"
             "      - {\"type\": \"uses\", \"to\": \"M1\"}\n"
             "      - {\"type\": \"uses\", \"to\": \"M1\"}\n"
+            "    measurements: [{\"subject\": \"BC-250 GDDR6\", \"metric\": \"bandwidth\", \"value\": \"388\", \"unit\": \"GB/s\", \"relation\": \"ge\"}]\n"
             "  - id: M3\n"
             "    status: REFUTED\n"
             "    date: 2026-12-03\n"
@@ -62,11 +66,11 @@ class FactsYamlToNtkfTests(unittest.TestCase):
             doc1, raw1 = conv.compile_facts_dir_to_ntkf(tdir, rank=4, max_concepts=32)
             doc2, raw2 = conv.compile_facts_dir_to_ntkf(tdir, rank=4, max_concepts=32)
             self.assertEqual(raw1, raw2)
-            self.assertEqual(doc1.profile, tc.PROFILE_VERBATIM)
+            self.assertEqual(doc1.profile, tc.PROFILE_SEMANTIC_TENSOR)
             self.assertTrue(doc1.embed_boot)
             self.assertEqual(len(doc1.nodes), 5)  # ROOT + 1 area + 3 facts
-            self.assertGreater(len(doc1.tokens), 50)
-            self.assertEqual(len(doc1.knowledge_records), 1)
+            self.assertEqual(len(doc1.tokens), 0)
+            self.assertEqual(len(doc1.knowledge_records), 2)  # graph summary + ax:quantities:hardware
             stmt = doc1.knowledge_records[0].statement
             meta = doc1.knowledge_records[0].metadata
             self.assertEqual(stmt["facts"], 3)
@@ -76,15 +80,45 @@ class FactsYamlToNtkfTests(unittest.TestCase):
             self.assertEqual(meta["uses_edges"], 1)
             self.assertEqual(meta["refutes_edges"], 1)
             self.assertEqual(meta["truncated_claims"], 0)
-            self.assertEqual(meta["tokens_total"], len(doc1.tokens))
-            self.assertEqual(meta["profile"], "VERBATIM")
+            self.assertEqual(meta["tokens_total"], 0)
+            self.assertEqual(meta["quantities_total"], 2)
+            self.assertEqual(meta["profile"], "SEMANTIC_TENSOR")
 
-            # Verify zero truncation in title and 100% lossless preservation of every field in TOKS.
+            # Verify zero truncation in title and exact structured quantities query without TOKS dump.
             m1_node = next(nd for nd in doc1.nodes if doc1.symbols[nd.label_sym_id] == "fact:M1")
             m1_title = doc1.symbols[m1_node.title_sym_id]
             self.assertEqual(m1_title, f"[CONFIRMED] {long_claim}")
             self.assertNotIn("...", m1_title)
-            m1_text = conv.extract_node_text(doc1, "fact:M1")
+            self.assertEqual(conv.extract_node_text(doc1, "fact:M1"), f"[CONFIRMED] {long_claim}")
+
+            q_tg = qmod.query_quantities(doc1, metric="tg64", subject="Qwen3.6")
+            self.assertEqual(q_tg["matched"], 1)
+            self.assertEqual(q_tg["records"][0]["value"], "74.52")
+            self.assertEqual(q_tg["records"][0]["baseline"]["delta"], "3.32")
+
+            # Verify structured RELT carries date, date_from, source, CITES evidence, and quantity index triples.
+            m1_rel_tails = {
+                (tc.REL_TYPE_NAMES[doc1.relations.rel_type[i]], doc1.symbols[doc1.relations.tail_id[i]])
+                for i in range(len(doc1.relations.head_node))
+                if doc1.relations.head_node[i] == m1_node.node_id and not doc1.relations.tail_is_node[i]
+            }
+            self.assertIn(("RELATED_CONCEPT", "date:2026-12-01"), m1_rel_tails)
+            self.assertIn(("RELATED_CONCEPT", "date_from:2026-11-15"), m1_rel_tails)
+            self.assertIn(("RELATED_CONCEPT", "source:lab-unit-a"), m1_rel_tails)
+            self.assertIn(("CITES", "[HIP parity](../evidence/windows/2026-12-01-parity/README.md)"), m1_rel_tails)
+            self.assertIn(("RELATED_CONCEPT", "subject:Qwen3.6-35B-A3B UD-IQ2_M"), m1_rel_tails)
+            self.assertIn(("RELATED_CONCEPT", "metric:tg64"), m1_rel_tails)
+            self.assertIn(("RELATED_CONCEPT", "unit:tok/s"), m1_rel_tails)
+            self.assertIn(("EQUALS_EXPR", "tg64=74.52 tok/s [Qwen3.6-35B-A3B UD-IQ2_M]"), m1_rel_tails)
+
+            # Verify opt-in VERBATIM profile preserves every scalar field in TOKS.
+            doc_verb, raw_verb = conv.compile_facts_dir_to_ntkf(
+                tdir, rank=4, max_concepts=32, profile=tc.PROFILE_VERBATIM
+            )
+            self.assertEqual(tc.encode_tkf(doc_verb), raw_verb)
+            self.assertEqual(doc_verb.profile, tc.PROFILE_VERBATIM)
+            self.assertGreater(len(doc_verb.tokens), 50)
+            m1_text = conv.extract_node_text(doc_verb, "fact:M1")
             for needle in (
                 "Qwen3.6-35B-A3B",
                 "UD-IQ2_M",
@@ -98,26 +132,6 @@ class FactsYamlToNtkfTests(unittest.TestCase):
                 "lab-unit-a",
             ):
                 self.assertIn(needle, m1_text)
-
-            # Verify structured RELT carries date, date_from, source, and CITES evidence.
-            m1_rel_tails = {
-                (tc.REL_TYPE_NAMES[doc1.relations.rel_type[i]], doc1.symbols[doc1.relations.tail_id[i]])
-                for i in range(len(doc1.relations.head_node))
-                if doc1.relations.head_node[i] == m1_node.node_id and not doc1.relations.tail_is_node[i]
-            }
-            self.assertIn(("RELATED_CONCEPT", "date:2026-12-01"), m1_rel_tails)
-            self.assertIn(("RELATED_CONCEPT", "date_from:2026-11-15"), m1_rel_tails)
-            self.assertIn(("RELATED_CONCEPT", "source:lab-unit-a"), m1_rel_tails)
-            self.assertIn(("CITES", "[HIP parity](../evidence/windows/2026-12-01-parity/README.md)"), m1_rel_tails)
-
-            # Verify SEMANTIC_TENSOR profile still preserves full untruncated claim titles with 0 tokens.
-            doc_sem, raw_sem = conv.compile_facts_dir_to_ntkf(
-                tdir, rank=4, max_concepts=32, profile=tc.PROFILE_SEMANTIC_TENSOR
-            )
-            self.assertEqual(tc.encode_tkf(doc_sem), raw_sem)
-            self.assertEqual(doc_sem.profile, tc.PROFILE_SEMANTIC_TENSOR)
-            self.assertEqual(len(doc_sem.tokens), 0)
-            self.assertEqual(conv.extract_node_text(doc_sem, "fact:M1"), f"[CONFIRMED] {long_claim}")
 
             out_file = tdir / "facts.ntkf"
             out_file.write_bytes(raw1)
@@ -191,7 +205,40 @@ class FactsYamlToNtkfTests(unittest.TestCase):
                 "    edges: []\n      - {\"type\": \"uses\", \"to\": \"M2\"}\n",
                 encoding="utf-8",
             )
-            with self.assertRaisesRegex(ValueError, "outside an open edges list"):
+            with self.assertRaisesRegex(ValueError, "outside an open edges or measurements list"):
+                conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=8)
+
+            # Measurement security rejections: float value, node spoofing, NaN, duplicate JSON key, duplicate measurements:
+            (tdir / "a.yaml").write_text(
+                "area: a\nfacts:\n  - id: M1\n    status: MEASURED\n    claim: \"one\"\n"
+                "    measurements:\n      - {\"subject\": \"S\", \"metric\": \"fps\", \"value\": 60.5, \"unit\": \"FPS\"}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "forbids float"):
+                conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=8)
+
+            (tdir / "a.yaml").write_text(
+                "area: a\nfacts:\n  - id: M1\n    status: MEASURED\n    claim: \"one\"\n"
+                "    measurements:\n      - {\"node\": \"fact:M999\", \"subject\": \"S\", \"metric\": \"fps\", \"value\": \"60\", \"unit\": \"FPS\"}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "cannot target"):
+                conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=8)
+
+            (tdir / "a.yaml").write_text(
+                "area: a\nfacts:\n  - id: M1\n    status: MEASURED\n    claim: \"one\"\n"
+                "    measurements:\n      - {\"subject\": \"S\", \"metric\": \"fps\", \"value\": NaN, \"unit\": \"FPS\"}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "non-standard JSON constant"):
+                conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=8)
+
+            (tdir / "a.yaml").write_text(
+                "area: a\nfacts:\n  - id: M1\n    status: MEASURED\n    claim: \"one\"\n"
+                "    measurements:\n      - {\"subject\": \"S\", \"subject\": \"S2\", \"metric\": \"fps\", \"value\": \"60\", \"unit\": \"FPS\"}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
                 conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=8)
 
             (tdir / "a.yaml").write_text(
@@ -318,7 +365,9 @@ class FactsYamlToNtkfTests(unittest.TestCase):
                 "  - id: M3\n    status: \"CONFIRMED \"\n    claim: \"third confirmed\"\n    edges: []\n",
                 encoding="utf-8",
             )
-            doc, raw = conv.compile_facts_dir_to_ntkf(tdir, rank=2, max_concepts=32)
+            doc, raw = conv.compile_facts_dir_to_ntkf(
+                tdir, rank=2, max_concepts=32, profile=tc.PROFILE_VERBATIM
+            )
             self.assertEqual(tc.encode_tkf(doc), raw)
             self.assertEqual(doc.knowledge_records[0].statement["confirmed"], 3)
             self.assertEqual(len(doc.factor.concept_sym_ids), len(set(doc.factor.concept_sym_ids)))
@@ -355,37 +404,34 @@ class FactsYamlToNtkfTests(unittest.TestCase):
         raw = bundled.read_bytes()
         doc = tc.decode_tkf(raw)
         self.assertEqual(tc.encode_tkf(doc), raw)
-        self.assertEqual(doc.profile, tc.PROFILE_VERBATIM)
+        self.assertEqual(doc.profile, tc.PROFILE_SEMANTIC_TENSOR)
         self.assertTrue(doc.embed_boot)
         self.assertEqual(len(doc.artifacts), 8)
         self.assertGreaterEqual(len(doc.nodes), 900)
-        self.assertGreater(len(doc.tokens), 100_000)
+        self.assertEqual(len(doc.tokens), 0)
         self.assertGreaterEqual(len(doc.edges.dst), 1400)
         self.assertEqual(len(doc.edge_roles), len(doc.edges.dst))
-        self.assertEqual(len(doc.knowledge_records), 1)
+        self.assertGreaterEqual(len(doc.knowledge_records), 5)
         self.assertEqual(doc.knowledge_records[0].metadata["truncated_claims"], 0)
-        self.assertEqual(doc.knowledge_records[0].metadata["tokens_total"], len(doc.tokens))
+        self.assertEqual(doc.knowledge_records[0].metadata["tokens_total"], 0)
+        self.assertGreaterEqual(doc.knowledge_records[0].metadata["quantities_total"], 50)
 
-        # Regression check: zero 200-char '...' claim truncations, and full M933 payload preserved.
+        # Regression check: zero 200-char '...' claim truncations, and structured M933 quantities exact.
         fact_nodes = [nd for nd in doc.nodes if nd.depth == 2]
         self.assertGreaterEqual(len(fact_nodes), 900)
         for nd in fact_nodes:
-            self.assertGreater(nd.tok_len, 0)
+            self.assertEqual(nd.tok_len, 0)
             title = doc.symbols[nd.title_sym_id]
             self.assertFalse(title.endswith("..."), f"Truncated title detected on {doc.symbols[nd.label_sym_id]}")
-        m933_text = conv.extract_node_text(doc, "fact:M933")
-        for needle in (
-            "Qwen3.6-35B-A3B",
-            "UD-IQ2_M",
-            "74.52",
-            "74.48",
-            "ggml-hip.dll",
-            "8E7D9FD1",
-            "4894 of 4894",
-            "2026-10-31",
-            "[HIP llama.cpp parity]",
-        ):
-            self.assertIn(needle, m933_text)
+        m933_title = conv.extract_node_text(doc, "fact:M933")
+        for needle in ("Qwen3.6-35B-A3B", "UD-IQ2_M", "74.52", "74.48", "4894 of 4894"):
+            self.assertIn(needle, m933_title)
+
+        q_qwen36 = qmod.query_quantities(doc, subject="Qwen3.6-35B-A3B", metric="tg64", node_label="fact:M933")
+        self.assertEqual(q_qwen36["matched"], 2)
+        self.assertEqual([r["value"] for r in q_qwen36["records"]], ["74.52", "74.48"])
+        self.assertEqual(q_qwen36["records"][0]["baseline"]["value"], "71.2")
+        self.assertEqual(q_qwen36["records"][0]["baseline"]["delta"], "3.32")
 
         with me.MmapTKF(bundled) as mm:
             cone = mm.cone_zero_copy("fact:M934", max_depth=3)

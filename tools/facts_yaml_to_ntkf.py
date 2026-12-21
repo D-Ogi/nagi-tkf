@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from nagi_tkf import algebra_bridge as ab  # noqa: E402
 from nagi_tkf import core as tc  # noqa: E402
 from nagi_tkf import epistemic_kernel as ek  # noqa: E402
+from nagi_tkf import quantities as qmod  # noqa: E402
 from nagi_tkf import tensor_factor as tf  # noqa: E402
 
 _WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{1,47}")
@@ -86,6 +87,31 @@ _EDGE_MAP_TABLE: Dict[str, Tuple[str, str, int]] = {
     "supersedes": ("SEQ_NEXT", "BOUNDS", 4),
     "refutes": ("CITES", "CITES", 5),
 }
+
+
+_REL_OP_SYMBOL: Dict[str, str] = {
+    "eq": "=",
+    "ge": ">=",
+    "le": "<=",
+    "gt": ">",
+    "lt": "<",
+    "approx": "~",
+}
+
+
+def _strict_json_loads(raw: str, where: str) -> Any:
+    def _no_const(c: str) -> Any:
+        raise ValueError(f"{where}: non-standard JSON constant {c!r} forbidden")
+
+    def _no_dups(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"{where}: duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+
+    return json.loads(raw, parse_constant=_no_const, object_pairs_hook=_no_dups)
 
 
 def _strip_forbidden(text: str) -> str:
@@ -157,8 +183,9 @@ def parse_facts_yaml_with_meta(path: pathlib.Path) -> Tuple[bytes, Dict[str, Any
     meta: Dict[str, Any] = {}
     facts: List[Dict[str, Any]] = []
     cur: Dict[str, Any] | None = None
-    in_edges = False
+    open_list_key: str | None = None
     seen_edges_key = False
+    seen_meas_key = False
     facts_state: str | None = None
     offset = 0
 
@@ -196,20 +223,27 @@ def parse_facts_yaml_with_meta(path: pathlib.Path) -> Tuple[bytes, Dict[str, Any
             cur = {
                 "id": clean_fid,
                 "edges": [],
+                "measurements": [],
                 "_byte_start": offset,
                 "_byte_end": offset + line_bytes,
             }
             facts.append(cur)
-            in_edges = False
+            open_list_key = None
             seen_edges_key = False
+            seen_meas_key = False
         elif line.startswith("      - "):
-            if cur is None or not in_edges:
-                raise ValueError(f"{where}: edge outside an open edges list")
+            if cur is None or open_list_key not in ("edges", "measurements"):
+                raise ValueError(f"{where}: list item outside an open edges or measurements list")
             try:
-                edge = json.loads(line[8:])
+                obj = _strict_json_loads(line[8:], where)
             except json.JSONDecodeError as exc:
-                raise ValueError(f"{where}: edge is not valid JSON ({exc})") from exc
-            cur["edges"].append(_validate_edge_obj(edge, where))
+                raise ValueError(f"{where}: {open_list_key[:-1]} is not valid JSON ({exc})") from exc
+            if open_list_key == "edges":
+                cur["edges"].append(_validate_edge_obj(obj, where))
+            else:
+                if not isinstance(obj, dict):
+                    raise ValueError(f"{where}: measurement must be a JSON object")
+                cur["measurements"].append(obj)
             cur["_byte_end"] = offset + line_bytes
         else:
             m = re.match(r"^    ([a-z][a-z0-9_]*):(.*)$", line)
@@ -218,33 +252,44 @@ def parse_facts_yaml_with_meta(path: pathlib.Path) -> Tuple[bytes, Dict[str, Any
             key, rest = m.group(1), m.group(2)
             if key == "id":
                 raise ValueError(f"{where}: cannot redefine fact 'id'")
-            if key == "edges":
-                if seen_edges_key:
-                    raise ValueError(f"{where}: duplicate key 'edges'")
-                seen_edges_key = True
+            if key in ("edges", "measurements"):
+                if key == "edges":
+                    if seen_edges_key:
+                        raise ValueError(f"{where}: duplicate key 'edges'")
+                    seen_edges_key = True
+                else:
+                    if seen_meas_key:
+                        raise ValueError(f"{where}: duplicate key 'measurements'")
+                    seen_meas_key = True
                 rest_s = rest.strip()
                 if rest_s == "":
-                    cur["edges"] = []
-                    in_edges = True
+                    cur[key] = []
+                    open_list_key = key
                 elif rest_s == "[]":
-                    cur["edges"] = []
-                    in_edges = False
+                    cur[key] = []
+                    open_list_key = None
                 elif rest_s.startswith("["):
                     try:
-                        inline = json.loads(rest_s)
+                        inline = _strict_json_loads(rest_s, where)
                     except json.JSONDecodeError as exc:
-                        raise ValueError(f"{where}: inline edges is not valid JSON ({exc})") from exc
+                        raise ValueError(f"{where}: inline {key} is not valid JSON ({exc})") from exc
                     if not isinstance(inline, list):
-                        raise ValueError(f"{where}: inline edges must be a JSON list")
-                    cur["edges"] = [_validate_edge_obj(e, where) for e in inline]
-                    in_edges = False
+                        raise ValueError(f"{where}: inline {key} must be a JSON list")
+                    if key == "edges":
+                        cur[key] = [_validate_edge_obj(e, where) for e in inline]
+                    else:
+                        for item in inline:
+                            if not isinstance(item, dict):
+                                raise ValueError(f"{where}: inline measurement must be a JSON object")
+                        cur[key] = inline
+                    open_list_key = None
                 else:
-                    raise ValueError(f"{where}: invalid edges value: {rest_s[:40]!r}")
+                    raise ValueError(f"{where}: invalid {key} value: {rest_s[:40]!r}")
             else:
                 if key in cur:
                     raise ValueError(f"{where}: duplicate key {key!r}")
                 cur[key] = _scalar(rest, where)
-                in_edges = False
+                open_list_key = None
             cur["_byte_end"] = offset + line_bytes
         offset += line_bytes
 
@@ -268,7 +313,7 @@ def _fact_token_stream(fact: Dict[str, Any]) -> List[str]:
     toks: List[str] = []
     ordered_keys = list(_FACT_FIELD_ORDER) + sorted(
         k for k in fact
-        if not k.startswith("_") and k != "edges" and k not in _FACT_FIELD_ORDER
+        if not k.startswith("_") and k not in ("edges", "measurements") and k not in _FACT_FIELD_ORDER
     )
     for key in ordered_keys:
         val = fact.get(key)
@@ -324,7 +369,7 @@ def compile_facts_dir_to_ntkf(
     *,
     rank: int = 24,
     max_concepts: int = 384,
-    profile: int = tc.PROFILE_VERBATIM,
+    profile: int = tc.PROFILE_SEMANTIC_TENSOR,
 ) -> Tuple[tc.TKFDocument, bytes]:
     """Compile all *.yaml files in facts_dir into a 20-section NAGI-TKF v1-rc1 container."""
     if isinstance(rank, bool) or not isinstance(rank, int) or not (1 <= rank <= tc.MAX_FACT_RANK):
@@ -506,6 +551,8 @@ def compile_facts_dir_to_ntkf(
     ref_out_deg = [0] * n_nodes
     ref_adj_out: List[List[int]] = [[] for _ in range(n_nodes)]
     seen_fact_edges: Set[Tuple[int, int, str]] = set()
+    quantities_by_area: Dict[str, List[qmod.QuantityRecord]] = collections.defaultdict(list)
+    total_quantities = 0
 
     for nid, (aid, area_name, fact) in fact_meta_by_node.items():
         scope_nid = area_node_ids[area_name]
@@ -519,10 +566,32 @@ def compile_facts_dir_to_ntkf(
                 if norm_val:
                     add_rel(nid, "RELATED_CONCEPT", False, f"{meta_key}:{norm_val}", scope_nid, 1)
         ev_val = fact.get("evidence")
-        if ev_val is not None:
-            norm_ev = _strip_forbidden(_format_scalar(ev_val))
-            if norm_ev:
-                add_rel(nid, "CITES", False, norm_ev, scope_nid, 2)
+        norm_ev = _strip_forbidden(_format_scalar(ev_val)) if ev_val is not None else None
+        if norm_ev:
+            add_rel(nid, "CITES", False, norm_ev, scope_nid, 2)
+        date_str = _strip_forbidden(_format_scalar(fact["date"])) if fact.get("date") is not None else None
+        for idx, raw_m in enumerate(fact.get("measurements", [])):
+            expected_node = f"fact:{fact['id']}"
+            qrec = qmod.QuantityRecord.from_raw(
+                raw_m,
+                default_id=f"{fact['id']}#{idx}",
+                default_node=expected_node,
+                default_status=status,
+                default_date=date_str or None,
+                default_evidence=norm_ev or None,
+            )
+            if qrec.node_label != expected_node:
+                raise ValueError(
+                    f"measurement {qrec.record_id!r} inside fact {fact['id']!r} cannot target {qrec.node_label!r}"
+                )
+            quantities_by_area[area_name].append(qrec)
+            total_quantities += 1
+            add_rel(nid, "RELATED_CONCEPT", False, f"subject:{qrec.subject}", scope_nid, 2)
+            add_rel(nid, "RELATED_CONCEPT", False, f"metric:{qrec.metric}", scope_nid, 2)
+            add_rel(nid, "RELATED_CONCEPT", False, f"unit:{qrec.unit}", scope_nid, 1)
+            rel_op = _REL_OP_SYMBOL[qrec.relation]
+            q_expr = f"{qrec.metric}{rel_op}{qmod.format_exact_quantity(qrec.value)} {qrec.unit} [{qrec.subject}]"
+            add_rel(nid, "EQUALS_EXPR", False, q_expr, scope_nid, 3)
         for edge in fact.get("edges", []):
             etype = str(edge["type"])
             to_id = str(edge["to"])
@@ -828,12 +897,25 @@ def compile_facts_dir_to_ntkf(
             "profile": tc.PROFILE_NAMES[profile],
             "tokens_total": len(final_tokens),
             "truncated_claims": 0,
+            "quantities_total": total_quantities,
             "uses_edges": edge_type_counts.get("uses", 0),
             "supports_edges": edge_type_counts.get("supports", 0),
             "supersedes_edges": edge_type_counts.get("supersedes", 0),
             "refutes_edges": edge_type_counts.get("refutes", 0),
         },
     })
+
+    kobj_list: List[ek.KnowledgeRecord] = [kobj_graph]
+    for area_name in sorted(quantities_by_area):
+        recs = quantities_by_area[area_name]
+        if recs:
+            kobj_list.append(
+                qmod.build_quantity_kobj(
+                    area_name,
+                    f"Structured exact-rational quantities for area: {area_name}",
+                    recs,
+                )
+            )
 
     doc = tc.TKFDocument(
         artifacts=artifacts,
@@ -851,7 +933,7 @@ def compile_facts_dir_to_ntkf(
         relations=relations,
         factor=factor,
         edge_roles=(),
-        knowledge_records=(kobj_graph,),
+        knowledge_records=tuple(kobj_list),
         embed_boot=True,
     )
     doc.edge_roles = ab.compute_canonical_l2_edge_roles(doc)
@@ -868,9 +950,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--max-concepts", type=int, default=384, help="Maximum concept columns (default: 384)")
     parser.add_argument(
         "--profile",
-        choices=("verbatim", "semantic"),
-        default="verbatim",
-        help="NAGI-TKF profile: verbatim (default, lossless TOKS + full titles) or semantic (0-token TOKS, full titles)",
+        choices=("semantic", "verbatim"),
+        default="semantic",
+        help="NAGI-TKF profile: semantic (default, 0-token TOKS + structured KOBJ/RELT/FACT) or verbatim (opt-in packed TOKS)",
     )
     args = parser.parse_args(argv)
 
@@ -904,6 +986,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "fact_concepts": verified.factor.num_concepts,
         "fact_rank": verified.factor.rank,
         "kobj_count": len(verified.knowledge_records),
+        "quantities_total": len(qmod.extract_quantities(verified)),
     }
     print(json.dumps(summary, indent=2))
     return 0

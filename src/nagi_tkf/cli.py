@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from . import core as tc
 from . import latex_compiler as compiler
+from . import quantities as qmod
 from . import tensor_factor as tf
 
 
@@ -697,6 +698,36 @@ def cmd_epistemic_experiment(args: argparse.Namespace) -> None:
     print(json.dumps(res, indent=2))
 
 
+def cmd_quantities(args: argparse.Namespace) -> None:
+    doc = _load(pathlib.Path(args.file))
+    conds: Dict[str, str] = {}
+    for item in args.cond:
+        if "=" not in item:
+            raise ValueError(f"--cond must be in k=v form, got {item!r}")
+        k, v = item.split("=", 1)
+        k = k.strip()
+        if not k:
+            raise ValueError(f"--cond key must be non-empty, got {item!r}")
+        if k in conds:
+            raise ValueError(f"duplicate --cond key: {k!r}")
+        conds[k] = v.strip()
+    res = qmod.query_quantities(
+        doc,
+        subject=args.subject,
+        metric=args.metric,
+        unit=args.unit,
+        status=args.status,
+        node_label=args.node,
+        min_value=args.min_value,
+        max_value=args.max_value,
+        conditions=conds or None,
+        sort_by=args.sort,
+        descending=not args.asc,
+        limit=args.limit,
+    )
+    print(json.dumps(res, indent=2))
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     ap = argparse.ArgumentParser(description="NAGI-TKF v1-rc1 AI-native tensor-knowledge CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -862,6 +893,21 @@ def main(argv: Optional[List[str]] = None) -> None:
     p.add_argument("--base", default="examples/nagi-tkf-discoveries.ntkf")
     p.add_argument("--out", default=None)
     p.set_defaults(func=cmd_epistemic_experiment)
+
+    p = sub.add_parser("quantities")
+    p.add_argument("file")
+    p.add_argument("--metric", default=None)
+    p.add_argument("--subject", default=None)
+    p.add_argument("--unit", default=None)
+    p.add_argument("--status", default=None)
+    p.add_argument("--node", default=None)
+    p.add_argument("--min", dest="min_value", default=None)
+    p.add_argument("--max", dest="max_value", default=None)
+    p.add_argument("--cond", action="append", default=[], help="Condition filter k=v (repeatable)")
+    p.add_argument("--sort", choices=("value", "date", "id"), default="value")
+    p.add_argument("--asc", action="store_true")
+    p.add_argument("--limit", type=int, default=50)
+    p.set_defaults(func=cmd_quantities)
 
     from . import compact_cli, expl_cli, gain_cli
 
