@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
+import io
 import pathlib
 import sys
+import tempfile
 import unittest
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -14,7 +17,9 @@ sys.path.insert(0, str(_REPO_ROOT / "tools"))
 
 from generate_conformance_vectors import LEAN_SOURCE as SOURCE  # noqa: E402
 from generate_conformance_vectors import build_lean_doc as lean_doc  # noqa: E402
+from nagi_tkf import cli  # noqa: E402
 from nagi_tkf import core as tc  # noqa: E402
+
 
 class TestLeanText(unittest.TestCase):
     def test_text_survives(self) -> None:
@@ -96,6 +101,21 @@ class TestExactLeanArtifacts(unittest.TestCase):
             else:
                 self._refused(doc, "COVG")
 
+    def test_whitespace_coverage_must_agree(self) -> None:
+        doc = lean_doc()
+        size = doc.artifacts[1].byte_len
+        doc.coverage = [tc.CoverageRec(1, size, size, 3, 2, 0)]
+        self._refused(doc, "COVG")
+
+    def test_exact_artifacts_have_different_names(self) -> None:
+        for flags, good in ((0, True), (tc.ART_FLAG_EXACT_TEXT, False)):
+            doc = lean_doc(art_flags=flags)
+            doc.artifacts.append(dataclasses.replace(doc.artifacts[1], art_id=2, byte_len=0, sha256=hashlib.sha256(b"").digest()))
+            if good:
+                tc.encode_tkf(doc)
+            else:
+                self._refused(doc, "same name")
+
     def test_without_the_flag_nothing_changes(self) -> None:
         for profile in tc.PROFILE_NAMES:
             with self.subTest(profile=profile):
@@ -117,6 +137,42 @@ class TestExactLeanArtifacts(unittest.TestCase):
         doc.sym_matrix = dataclasses.replace(doc.sym_matrix, num_syms=6)
         got = tc.decode_tkf(tc.encode_tkf(doc))
         self.assertEqual([tc.exact_artifact_bytes(got, a) for a in (1, 2)], [b"ac", b"b"])
+
+
+class TestExport(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = pathlib.Path(tmp.name)
+
+    def _export(self, doc: tc.TKFDocument, out: pathlib.Path) -> None:
+        box = self.dir / "box.ntkf"
+        box.write_bytes(tc.encode_tkf(doc))
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            cli.main(["export-exact", str(box), "--out", str(out)])
+
+    def test_writes_into_a_new_directory(self) -> None:
+        self._export(lean_doc(), self.dir / "new" / "out")
+        self.assertEqual((self.dir / "new" / "out" / "A.lean").read_bytes(), SOURCE.encode("utf-8"))
+
+    def test_an_existing_directory_is_refused(self) -> None:
+        out, outside = self.dir / "out", self.dir / "outside.txt"
+        out.mkdir()
+        try:
+            (out / "A.lean").symlink_to(outside)  # a link that leads out of the directory
+        except OSError:
+            pass  # no right to make links: the plain directory is still a case
+        with self.assertRaises(SystemExit):
+            self._export(lean_doc(), out)
+        self.assertFalse(outside.exists())
+
+    def test_names_that_can_be_one_file(self) -> None:
+        doc = lean_doc(b"a.lean", [(0, 6, ["a.lean"])])
+        twin = dataclasses.replace(doc.artifacts[1], art_id=2, byte_len=0, sha256=hashlib.sha256(b"").digest())
+        doc.artifacts.append(dataclasses.replace(twin, name_sym_id=doc.symbols.index("a.lean")))
+        with self.assertRaises(SystemExit):
+            self._export(doc, self.dir / "out")
+        self.assertFalse((self.dir / "out").exists())
 
 
 class TestBundledLeanStatements(unittest.TestCase):

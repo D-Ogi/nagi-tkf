@@ -751,13 +751,20 @@ def build_lean_doc(
 
 
 def _craft_lean(
-    *, role: int = tc.ART_ROLE_LEAN, art_flags: int = tc.ART_FLAG_EXACT_TEXT, **fields: Any
+    *, role: int = tc.ART_ROLE_LEAN, art_flags: int = tc.ART_FLAG_EXACT_TEXT, twin: bool = False, **fields: Any
 ) -> bytes:
-    """A container that breaks SPEC 4.4 or 4.5: encoded as a companion document, then given `role` and `art_flags`."""
-    raw = tc.encode_tkf(build_lean_doc(role=1, art_flags=0, **fields))
+    """A container that breaks SPEC 4.4 or 4.5: encoded as a companion document, then given `role` and `art_flags`.
+
+    With `twin`, an empty artifact with the same name follows.
+    """
+    doc = build_lean_doc(role=1, art_flags=0, **fields)
+    if twin:
+        doc.artifacts.append(tc.ArtifactRec(2, 1, 0, 0, hashlib.sha256(b"").digest(), doc.artifacts[1].name_sym_id))
+    raw = tc.encode_tkf(doc)
     off, size, _ = tc.parse_and_verify_header_toc(memoryview(raw))[2][b"ARTS"]
     arts = bytearray(raw[off : off + size])
-    arts[4 + 52 + 4 : 4 + 52 + 6] = bytes((role, art_flags))  # role and flags of row 1
+    for row in range(1, len(doc.artifacts)):
+        arts[4 + 52 * row + 4 : 4 + 52 * row + 6] = bytes((role, art_flags))
     return _reassemble(raw, {b"ARTS": bytes(arts)})
 
 
@@ -1445,7 +1452,7 @@ def generate_all(out_dir: pathlib.Path) -> dict:
         "Limit operator hiding function-jet pole in denominator of AFFINE_LAW_PROOF",
     )
 
-    # 29-37. EXACT_TEXT artifacts that are not exact (SPEC 4.4) and a proof claim on a Lean node (SPEC 4.5)
+    # 29-40. EXACT_TEXT artifacts that are not exact (SPEC 4.4) and a proof claim on a Lean node (SPEC 4.5)
     _record_invalid_ntkf(
         "neg_29_lean_lost_spaces.ntkf",
         _craft_lean(source=b"def a := 1", rows=[(0, 10, ["def", "a", ":=", "1"])]),
@@ -1490,6 +1497,24 @@ def generate_all(out_dir: pathlib.Path) -> dict:
         "neg_37_undefined_artifact_flag.ntkf",
         _craft_lean(art_flags=0x03),
         "Undefined bit in ARTS.flags",
+    )
+    # In each of the next three files the length, the spans and the SHA-256 agree: one rule alone refuses it.
+    _record_invalid_ntkf(
+        "neg_38_lean_unknown_escape.ntkf",
+        _craft_lean(source=b"q", rows=[(0, 1, ["\\q"])]),
+        "Lean artifact with an escape that is not one of the four, and that a lenient reader reads as the right text",
+    )
+    big = "a" * tc.MAX_STRING_BYTES
+    count = tc.MAX_FILE_BYTES // len(big) + 1
+    _record_invalid_ntkf(
+        "neg_39_exact_size_cap.ntkf",
+        _craft_lean(source=big.encode() * count, rows=[(0, len(big) * count, [big] * count)]),
+        "Exact artifact that is larger than MAX_FILE_BYTES although the container is small",
+    )
+    _record_invalid_ntkf(
+        "neg_40_exact_same_name.ntkf",
+        _craft_lean(twin=True),
+        "Two exact artifacts with the same name",
     )
 
     # Record expected digests of the bundled monographs and of the exact Lean sources in examples/

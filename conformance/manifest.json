@@ -269,6 +269,24 @@
       "description": "Undefined bit in ARTS.flags",
       "file_sha256": "5228f2c3d509cf67b9ff1539df73bf594d2a4e2d2d6e616fdf099142617fcff7",
       "path": "invalid/neg_37_undefined_artifact_flag.ntkf"
+    },
+    {
+      "bytes": 3136,
+      "description": "Lean artifact with an escape that is not one of the four, and that a lenient reader reads as the right text",
+      "file_sha256": "70d78b2309759104bdc59f5bd138427073b2caaac6a3c879b26eb9fb5a41a7ea",
+      "path": "invalid/neg_38_lean_unknown_escape.ntkf"
+    },
+    {
+      "bytes": 134208,
+      "description": "Exact artifact that is larger than MAX_FILE_BYTES although the container is small",
+      "file_sha256": "c6148bc09027d1eadba45f2967e4618a93d8862644c4f3b15a2b91c9ea4d7030",
+      "path": "invalid/neg_39_exact_size_cap.ntkf"
+    },
+    {
+      "bytes": 3264,
+      "description": "Two exact artifacts with the same name",
+      "file_sha256": "ec1a7c5cf39d6d8c6c4c25fd4de7a09bc82e33f91be7039ab403af0d1c37cee0",
+      "path": "invalid/neg_40_exact_same_name.ntkf"
     }
   ],
   "invalid_ntkp": [

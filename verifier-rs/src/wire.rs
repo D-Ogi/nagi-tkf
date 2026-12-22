@@ -795,6 +795,9 @@ fn parse_arts(buf: &[u8], profile: u8, symbols: &[String]) -> Result<Vec<Artifac
         if !is_valid_art_name(name) {
             return Err(format!("ARTS unsafe artifact name '{}'", name));
         }
+        if flags != 0 && out.iter().any(|a: &ArtifactRow| a.exact && a.name_sym_id == name_sym_id) {
+            return Err("ARTS two exact artifacts have the same name".to_string());
+        }
         let mut sha256 = [0u8; 32];
         sha256.copy_from_slice(&buf[base + 16..base + 48]);
         out.push(ArtifactRow { role, exact: flags != 0, byte_len, sha256, name_sym_id });
@@ -1928,7 +1931,9 @@ fn parse_covg(buf: &[u8], artifacts: &[ArtifactRow], n_arts: u32) -> Result<(), 
         {
             return Err("COVG coverage bounds violated".to_string());
         }
-        if artifacts[art_id as usize].exact && covered_bytes != total_bytes {
+        if artifacts[art_id as usize].exact
+            && (covered_bytes != total_bytes || covered_nonws_bytes != nonws_bytes)
+        {
             return Err("COVG does not cover an exact artifact".to_string());
         }
     }

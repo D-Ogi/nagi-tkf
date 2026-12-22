@@ -27,7 +27,11 @@ from . import epistemic_kernel as ek
 
 
 class MmapTKF:
-    """Zero-copy, lazy Verify-on-Touch reader over a NAGI-TKF v1-rc1 document."""
+    """Zero-copy, lazy Verify-on-Touch reader over a NAGI-TKF v1-rc1 document.
+
+    A touch checks the digest and the form of one section. Rules between sections, for example the exact text and
+    the ban on proof claims about Lean (SPEC 4.4 and 4.5), hold only after `verify_full()`.
+    """
 
     def __init__(
         self,

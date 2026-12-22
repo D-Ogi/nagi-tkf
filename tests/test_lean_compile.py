@@ -121,7 +121,7 @@ class TestLeanCompile(unittest.TestCase):
         self._cli("export-exact", box, "--out", str(out))
         self.assertEqual((out / "Lib.Basic.lean").read_bytes(), BASIC.encode("utf-8"))
         self.assertEqual((out / "Main.lean").read_bytes(), MAIN.encode("utf-8"))
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):  # no overwrite
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):  # only into a new directory
             self._cli("export-exact", box, "--out", str(out))
 
 

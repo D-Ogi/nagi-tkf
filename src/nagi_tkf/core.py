@@ -890,6 +890,8 @@ def _validate_document_and_kb(doc: TKFDocument) -> ek.VerifiedKnowledgeBase:
             raise TKFSecurityError(f"ARTS undefined flag bits 0x{a.flags:02X}")
         if a.flags and (a.role != ART_ROLE_LEAN or doc.profile != PROFILE_VERBATIM):
             raise TKFSecurityError(f"ARTS EXACT_TEXT flag needs the Lean role and the VERBATIM profile (artifact {i})")
+        if a.flags and any(b.flags and b.name_sym_id == a.name_sym_id for b in doc.artifacts[:i]):
+            raise TKFSecurityError(f"ARTS two exact artifacts have the same name (artifact {i})")
         if not isinstance(a.sha256, (bytes, bytearray)) or len(a.sha256) != 32:
             raise TKFSecurityError("ARTS sha256 must be 32 bytes")
         if not (0 <= a.name_sym_id < n_syms):
@@ -1269,7 +1271,8 @@ def _validate_document_and_kb(doc: TKFDocument) -> ek.VerifiedKnowledgeBase:
             raise TKFSecurityError("COVG covered or nonws bytes exceed total_bytes")
         if c.covered_nonws_bytes > c.nonws_bytes or c.covered_nonws_bytes > c.covered_bytes:
             raise TKFSecurityError("COVG covered_nonws_bytes exceeds bounds")
-        if doc.artifacts[c.art_id].flags & ART_FLAG_EXACT_TEXT and c.covered_bytes != c.total_bytes:
+        exact = doc.artifacts[c.art_id].flags & ART_FLAG_EXACT_TEXT
+        if exact and (c.covered_bytes != c.total_bytes or c.covered_nonws_bytes != c.nonws_bytes):
             raise TKFSecurityError(f"COVG does not cover the exact artifact {c.art_id}")
 
     # 13. EROL (L2 edge roles parallel to ECSR)

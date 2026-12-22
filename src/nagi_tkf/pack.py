@@ -38,7 +38,10 @@ assert _PACK_CAT_ENTRY.size == PACK_CATALOG_ENTRY_SIZE
 
 
 def pack_documents(doc_payloads: Sequence[bytes | bytearray | memoryview]) -> bytes:
-    """Pack multiple verified .ntkf byte payloads into a 4 KiB page-aligned .ntkp shard."""
+    """Pack multiple verified .ntkf byte payloads into a 4 KiB page-aligned .ntkp shard.
+
+    This function checks only the header and the TOC of each payload. The caller does the full verification.
+    """
     n_docs = len(doc_payloads)
     if n_docs == 0 or n_docs > MAX_PACK_DOCS:
         raise tc.TKFSecurityError(f"Invalid pack doc_count: {n_docs}")

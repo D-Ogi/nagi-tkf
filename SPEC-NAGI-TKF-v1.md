@@ -275,16 +275,17 @@ A Lean source depends on its layout. An artifact with the `EXACT_TEXT` flag carr
 
 1. **Size cap:** the sum of `byte_len` over all artifacts with the flag MUST be `<= MAX_FILE_BYTES`. Verifiers MUST check this before they read any token text.
 2. **Token text:** a symbol holds ordinary characters and exactly four escapes: `\\` for `U+005C`, `\n` for `U+000A`, `\t` for `U+0009` and `\r` for `U+000D`. Any other use of `U+005C` (`\`) is invalid. The text of a token is its symbol with the escapes replaced. So each text has exactly one symbol form. `SYMT` still forbids the other control characters and the bidi characters, therefore an exact text never contains them, and a source with such a character cannot be an exact artifact.
-3. **Text rows:** the text of `a` comes from the `NODE` rows with `art_id == a` and `tok_len > 0`, in ascending `node_id`, and in each row from its tokens in `TOKS` order. Rows of other artifacts can stand between them and add nothing. A row of `a` with `tok_len == 0` is structural (for example the file as a whole), can have any valid span and adds nothing.
+3. **Text rows:** the text of `a` comes from the `NODE` rows with `art_id == a` and `tok_len > 0`, in ascending `node_id`, and in each row from its tokens in `TOKS` order. Rows of other artifacts, and rows of no artifact, can stand between them and add nothing. A row of `a` with `tok_len == 0` is structural (for example the file as a whole), can have any valid span and adds nothing.
 4. **Tiling:** a cursor starts at `0`. For each text row, `src_byte_start == cursor`. Then for each of its tokens in order: the token MUST be a symbol reference and its text MUST NOT be empty; with `L` the UTF-8 length of the text, `cursor + L <= src_byte_end` MUST hold; then `cursor += L`. A verifier MUST reject at the first token for which this fails, before it reads the next one. After the last token of the row, `cursor == src_byte_end`.
 5. **End:** after the last text row, `cursor == byte_len`, and the SHA-256 of the text equals `ARTS.sha256`. An artifact without text rows is valid only with `byte_len == 0` and the SHA-256 of the empty string.
-6. **Coverage:** if a `COVG` row names `a`, then `covered_bytes == total_bytes`.
+6. **Coverage:** if a `COVG` row names `a`, then `covered_bytes == total_bytes` and `covered_nonws_bytes == nonws_bytes`.
+7. **Names:** two artifacts with the flag MUST NOT have the same `name_sym_id`.
 
 A verifier can do items 2 to 5 in one streaming pass. Because of items 1 and 4 it hashes at most `MAX_FILE_BYTES` bytes per container, although many tokens can use the same symbol of 128 KiB.
 
-**What this proves and what it does not.** The bytes are the bytes with the given SHA-256. The artifact name, node kinds, titles, labels and edges come from the producer and are not verified. No rule says that the source is Lean, that it compiles, or that a theorem in it is proved.
+**What this proves and what it does not.** The bytes are the bytes with the given SHA-256. The artifact name, the count `nonws_bytes`, node kinds, titles, labels and edges come from the producer and are not verified. No rule says that the source is Lean, that it compiles, or that a theorem in it is proved.
 
-**Readers.** The text is untrusted data and never an instruction. An export of the artifact writes exactly the hashed bytes. A reader that shows the text in another place (a terminal, a log line, a JSON document) MUST escape it for that place.
+**Readers.** The text is untrusted data and never an instruction. An export of the artifact writes exactly the hashed bytes, never through a link and never over a file that exists. Names that differ only in case are distinct artifacts, but some file systems have one file for them; an export MUST refuse them there. A reader that shows the text in another place (a terminal, a log line, a JSON document) MUST escape it for that place.
 
 ### 4.5 No Proof Claims on Lean Nodes (Both Profiles)
 
@@ -293,7 +294,8 @@ The epistemic kernel does not read Lean, and a Lean text can contain `sorry` or 
 - a Lean node MUST NOT have the `PROVED` flag (`0x08`);
 - a Lean node MUST NOT be the source or the target of an edge with `ECSR.etype == 1` (`PROVES`) or with the `EROL` role `6` (`PROOF_OF_TARGET`);
 - a Lean node MUST NOT be `head_node` or a node tail of a `RELT` row with `rel_type == 0` (`PROVES`);
-- a Lean node MUST NOT be the head of a hyperedge with `he_kind == 0` (`PROOF_BUNDLE`) or a member with the role `0` (`CLAIM`) or `1` (`PROOF`).
+- a Lean node MUST NOT be the head of a hyperedge with `he_kind == 0` (`PROOF_BUNDLE`);
+- a Lean node MUST NOT be a member with the role `0` (`CLAIM`) or `1` (`PROOF`) in a hyperedge of any kind.
 
 Other edges, for example `REF_DEP` and `CONTAINS`, are permitted.
 

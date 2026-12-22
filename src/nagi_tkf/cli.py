@@ -185,16 +185,27 @@ def _exact_artifact_names(doc: tc.TKFDocument) -> List[str]:
 
 
 def cmd_export_exact(args: argparse.Namespace) -> None:
-    """Write the exact artifacts of a container as files; never overwrites a file."""
+    """Write the exact artifacts of a container as files into a directory that this command makes.
+
+    A new directory holds no file to overwrite and no link that could lead a write to another place.
+    """
     doc = _load(pathlib.Path(args.file))
     out_dir = pathlib.Path(args.out)
     names = _exact_artifact_names(doc)
     if not names:
         raise SystemExit("The container carries no exact artifact (compile Lean files with --lean-source and --profile verbatim)")
-    out_dir.mkdir(parents=True, exist_ok=True)
+    seen: Dict[str, str] = {}
+    for name in names:  # Windows ignores case and drops dots at the end of a file name
+        other = seen.setdefault(name.casefold().rstrip("."), name)
+        if other != name:
+            raise tc.TKFSecurityError(f"Artifacts {other!r} and {name!r} can be the same file on some systems")
+    contents = [tc.exact_artifact_bytes(doc, art_id) for art_id in tc.exact_artifact_ids(doc)]
+    try:
+        out_dir.mkdir(parents=True)
+    except FileExistsError:
+        raise SystemExit(f"Output directory exists: {out_dir} (export-exact makes a new one)") from None
     rows = []
-    for art_id, name in zip(tc.exact_artifact_ids(doc), names):
-        data = tc.exact_artifact_bytes(doc, art_id)
+    for name, data in zip(names, contents):
         path = out_dir / name
         with open(path, "xb") as fh:
             fh.write(data)
@@ -784,7 +795,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     p.add_argument("--embed-boot", action="store_true", help="Embed pinned Page-0 CANONICAL_BOOT_V1 descriptor")
     p.set_defaults(func=cmd_compile)
 
-    p = sub.add_parser("export-exact", help="Write the byte-exact artifacts of a VERBATIM container as files")
+    p = sub.add_parser("export-exact", help="Write the byte-exact artifacts of a VERBATIM container into a new directory")
     p.add_argument("file")
     p.add_argument("--out", required=True, metavar="DIR")
     p.set_defaults(func=cmd_export_exact)
