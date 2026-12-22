@@ -234,7 +234,17 @@ class TestLexicalTraps(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(names(f"def a := {text}\ndef b := 2\n"), ["a", "b"])
 
+    def test_a_string_that_does_not_close_hides_nothing(self) -> None:
+        for text in ('s!"{ f \\"x\\" }"', 's!"{"', """s!"'{'\""""):
+            with self.subTest(text=text):
+                self.assertEqual(names(f"def a := {text}\ndef b := 2\ndef c := 3\n"), ["a", "b", "c"])
+
+    def test_escape_in_the_code_of_a_string(self) -> None:
+        # The later brace and quote would close what a wrong reading of the escapes left open, and hide `b`.
+        self.assertEqual(names('def a := s!"{ f \\"x\\" }"\ndef b := y -- }\ndef c := "z"\n'), ["a", "b", "c"])
+
     def test_cardinality_is_not_a_command(self) -> None:
+        self.assertEqual(edges("def univ := 1\ndef f := #univ\n"), {("f", "univ")})
         for name in ("k₀", "card₀", "card'"):
             with self.subTest(name=name):
                 self.assertEqual(edges(f"def {name} := 1\ntheorem t :\n#{name} = 1 := by\n  rfl\n"), {("t", name)})
@@ -261,7 +271,7 @@ class TestHostileSizes(unittest.TestCase):
         self.assertLess(time.perf_counter() - started, 5.0)
 
     def test_time_grows_with_the_size(self) -> None:
-        for part in ("a b\n", "fun ( ", "| a\n", "a --\n", "a : = ", 's!"{', "section\nopen Q\ndef x := a.b.c.d\nend\n"):
+        for part in ("a b\n", "fun ( ", "| a\n", "a --\n", "a : = ", 's!"{', 's!"{" ', "section\nopen Q\ndef x := a.b.c.d\nend\n"):
             with self.subTest(part=part):
                 started = time.perf_counter()
                 source = ls.parse_lean_source("def f := " + part * (600_000 // len(part)))

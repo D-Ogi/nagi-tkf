@@ -39,7 +39,7 @@ _BLOCK_EDGE_RE = re.compile(r"/-|-/")
 _INTERPOLATED = ("s!", "f!", "m!")  # the string after one of these can hold code in braces
 _INTERPOLATION_RE: Mapping[str, "re.Pattern[str]"] = {
     '"': re.compile(r'\\.|["{]', re.DOTALL),  # text with interpolation
-    "{": re.compile(r"'(?:\\.|[^\\'\n])'|[\"{}]"),  # code
+    "{": re.compile(r"'(?:\\.|[^\\'\n])'|\\.|[\"{}]", re.DOTALL),  # code
     "'": re.compile(r'\\.|"', re.DOTALL),  # a plain string in the code
 }
 
@@ -147,13 +147,16 @@ def exact_pieces(text: str) -> List[str]:
     return _PIECE_RE.findall(text)
 
 
-def _interpolated_end(text: str, quote: int) -> int:
-    """End of the interpolated string that starts at `quote`: code in braces can hold strings of its own."""
+def _interpolated_end(text: str, quote: int) -> Optional[int]:
+    """End of the interpolated string that starts at `quote`: code in braces can hold strings of its own.
+
+    None when the string does not close.
+    """
     open_parts, pos = ['"'], quote + 1
     while open_parts:
         m = _INTERPOLATION_RE[open_parts[-1]].search(text, pos)
         if m is None:
-            return len(text)
+            return None
         part, sign, pos = open_parts[-1], m.group(), m.end()
         if len(sign) > 1:  # an escape or a character literal
             continue
@@ -169,7 +172,8 @@ def _interpolated_end(text: str, quote: int) -> int:
 def _lex(text: str) -> List[_Lex]:
     out: List[_Lex] = []
     pos = 0
-    while pos < len(text):
+    interpolation = True  # after a string that does not close, the rest is read as plain strings: one more try for
+    while pos < len(text):  # each string would read the file again, and a string must not hide the declarations after it
         m = _LEX_RE.match(text, pos)
         assert m is not None and m.lastgroup is not None  # `other` takes any character
         kind, end = m.lastgroup, m.end()
@@ -186,8 +190,12 @@ def _lex(text: str) -> List[_Lex]:
             closing = '"' + "#" * (len(m.group()) - 2)
             hit = text.find(closing, end)
             kind, end = "string", len(text) if hit < 0 else hit + len(closing)
-        elif kind == "string" and out and out[-1].text in _INTERPOLATED:
-            end = _interpolated_end(text, pos)
+        elif kind == "string" and interpolation and out and out[-1].text in _INTERPOLATED:
+            closed = _interpolated_end(text, pos)
+            interpolation = closed is not None
+            end = end if closed is None else closed
+        elif kind == "hash" and pos and text[pos - 1] not in "\n\ufeff":  # `#univ` in a term
+            kind, end = "other", pos + 1
         out.append(_Lex(kind, pos, end, text[pos:end]))
         pos = end
     return out
@@ -454,7 +462,7 @@ def parse_lean_source(text: str) -> LeanSource:
 
         argument = _next_ident(lexemes, command.keyword + 1, end)
         if word.text == "import":
-            if argument == "all":  # `import all M`; without a second name it is a module with the name `all`
+            if argument == "all":  # `import all M`, or a module `all` when no name follows
                 argument = _next_ident(lexemes, _skip_blank(lexemes, command.keyword + 1) + 1, end) or argument
             if argument is not None:
                 imports.append(argument)
