@@ -181,11 +181,13 @@ class TestBundledLeanStatements(unittest.TestCase):
         doc = tc.decode_tkf(raw)
         self.assertEqual(tc.encode_tkf(doc), raw)
         exact = tc.exact_artifact_ids(doc)
-        self.assertEqual(len(exact), 41)
+        self.assertEqual(len(exact), 62)  # 41 statements and 21 files with the definitions behind them
+        statements = 0
         for art_id in exact:
             text = tc.exact_artifact_bytes(doc, art_id).decode("utf-8")
             self.assertIn("\n  ", text)  # the layout is there, not only the words
-            self.assertIn("Statement", text)
+            statements += "theorem statement : Statement" in text
+        self.assertEqual(statements, 41)
 
 
 class TestNoProofClaimOnLean(unittest.TestCase):
