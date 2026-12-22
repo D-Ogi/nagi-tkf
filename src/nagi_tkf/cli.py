@@ -14,6 +14,7 @@ from . import core as tc
 from . import latex_compiler as compiler
 from . import quantities as qmod
 from . import tensor_factor as tf
+from . import text_view
 
 
 def _load(path: pathlib.Path) -> tc.TKFDocument:
@@ -108,28 +109,6 @@ def _render_token_stream(doc: tc.TKFDocument, nid: int, max_tokens: int) -> Tupl
         else:
             out.append(doc.symbols[t])
     return out, limit < nd.tok_len
-
-
-def _render_compact_text(doc: tc.TKFDocument, nid: int, max_tokens: int) -> Tuple[str, bool]:
-    """Compact detokenized view with `<MATH#id>` placeholders (cuts JSON array overhead ~4x).
-
-    A node of an exact artifact gives its exact text. The caller prints JSON, which escapes line ends and tabs.
-    """
-    nd = doc.nodes[nid]
-    if nd.art_id in tc.exact_artifact_ids(doc):
-        shown = nd.tok_len if max_tokens <= 0 else min(nd.tok_len, max_tokens)
-        ids = doc.tokens[nd.tok_offset : nd.tok_offset + shown]
-        return "".join(tc.unescape_exact_text(doc.symbols[t]) for t in ids), shown < nd.tok_len
-    parts: List[str] = []
-    limit = nd.tok_len if max_tokens <= 0 else min(nd.tok_len, max_tokens)
-    for idx in range(limit):
-        t = doc.tokens[nd.tok_offset + idx]
-        if t & tc.TOKEN_MATH_BIT:
-            eid = t & ~tc.TOKEN_MATH_BIT
-            parts.append(f"<MATH#{eid}>")
-        else:
-            parts.append(doc.symbols[t])
-    return " ".join(parts), limit < nd.tok_len
 
 
 def cmd_compile(args: argparse.Namespace) -> None:
@@ -378,7 +357,7 @@ def _inspect_single_node(doc: tc.TKFDocument, nid: int, args: argparse.Namespace
         res["tokens_total"] = doc.nodes[nid].tok_len
         res["truncated"] = trunc
     if args.text:
-        txt, trunc = _render_compact_text(doc, nid, args.max_tokens)
+        txt, trunc = text_view.node_text(doc, nid, args.max_tokens)
         res["compact_text"] = txt
         res["tokens_total"] = doc.nodes[nid].tok_len
         res["truncated"] = trunc
@@ -561,6 +540,7 @@ def cmd_ast(args: argparse.Namespace) -> None:
             "ast_len": m.ast_len,
             "max_depth": m.max_depth,
             "complexity": m.complexity,
+            "latex": text_view.formula(doc, eid) if tc.MATH_MODE_NAMES[m.mode] != "TIKZ_GEOM" else None,
             "sexpr": _ast_to_sexpr_iterative(doc, eid),
         })
     shown = exprs if args.limit <= 0 else exprs[: args.limit]
@@ -819,7 +799,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     p.add_argument("targets", nargs="+")
     p.add_argument("--tokens", action="store_true")
     p.add_argument("--text", action="store_true")
-    p.add_argument("--max-tokens", type=int, default=200)
+    p.add_argument("--max-tokens", type=int, default=0, help="Show at most this number of tokens (default: 0 = the whole node)")
     p.set_defaults(func=cmd_node)
 
     p = sub.add_parser("rdeps")

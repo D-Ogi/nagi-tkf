@@ -46,6 +46,8 @@ python tkf.py compile --ref-dir paper --main main.tex --no-lean --no-pdf --profi
 python tkf.py node paper.ntkf lean:Demo.Basic:Demo.double --text
 python tkf.py export-exact paper.ntkf --out exported
 ```
+`node --text` shows the whole node: a Lean node with its exact text, a prose node with normal spaces and with its formulas as LaTeX. `--max-tokens N` limits the output.
+
 The node boundaries, labels (`lean:<module>:<full name>`) and edges come from a lexical reading of the source, not from Lean. A command must start in column 0. A name that is local to a declaration, or that can mean two declarations, gets no edge. A source with bidi or control characters other than LF, CR and TAB is refused.
 
 License: PolyForm Noncommercial License 1.0.0 ([LICENSE.md](LICENSE.md)). Formal wire and epistemic specification: [SPEC-NAGI-TKF-v1.md](SPEC-NAGI-TKF-v1.md). Security model: [SECURITY.md](SECURITY.md).

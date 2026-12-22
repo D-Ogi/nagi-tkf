@@ -47,5 +47,5 @@ Measure whether an AI agent with **zero prior knowledge** of a 12,282-line mathe
 
 1. **`PROVES` metadata on `PROOF` summaries:** `tkf.py` attaches `"proves": {"id", "kind", "label"}` directly to `PROOF` summaries, eliminating extra lookup round-trips.
 2. **Zero inner-label aliasing on `PROOF` nodes:** Inner `\label{eq:...}` / `\label{fig:...}` labels inside `proof` environments remain resolvable via `REF_DEP` without overriding the `PROOF` node's primary label.
-3. **Explicit truncation metadata & compact `--text` view:** List/cone/node/AST commands emit `"total"`, `"shown"`, `"truncated"`, and `node --text` renders compact detokenized text with `<MATH#id>` placeholders (~4x smaller JSON than token arrays).
+3. **Explicit truncation metadata & compact `--text` view:** List/cone/node/AST commands emit `"total"`, `"shown"`, `"truncated"`, and `node --text` shows the whole text of a node with its formulas as LaTeX (`--max-tokens N` limits it).
 4. **Hyperedge sorting & batched node queries:** `hyperedges --sort-by member_count` and multi-target `node id1 id2 ...`.

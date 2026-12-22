@@ -71,7 +71,7 @@ _ACCENTS = frozenset({
 _TEXT_CMDS = frozenset({r"\text", r"\textrm", r"\textit", r"\textbf", r"\mbox", r"\hbox"})
 
 _MATH_TOK_RE = re.compile(
-    r"(\\[A-Za-z@]+\*?|\\[^A-Za-z\s]|[0-9]+(?:\.[0-9]+)?|[A-Za-z]+|:=|[{}()\[\]^_&.,:;!+\-*/=<>|])"
+    r"(\\[A-Za-z@]+\*?|\\[^A-Za-z\s]|[0-9]+(?:\.[0-9]+)?|[A-Za-z]+|:=|[{}()\[\]^_&.,:;!+\-*/=<>|'])"
 )
 
 
@@ -191,7 +191,9 @@ def compile_math_ast_iterative(
                 while len(stack) > 1 and stack[-1][2] != "paren":
                     stack.pop()
                 if len(stack) > 1 and stack[-1][2] == "paren":
-                    stack.pop()
+                    group = nodes[int(stack.pop()[0])]
+                    if group.sym + tok not in ("()", "[]"):  # a half-open interval keeps both delimiters
+                        group.sym += tok
                 pop_pending()
             continue
 
@@ -545,6 +547,20 @@ class _LeanModule:
     @property
     def file_label(self) -> str:
         return f"artifact:{self.artifact_name}"
+
+
+def _split_verbatim(body: str) -> List[Tuple[str, bool]]:
+    """Cut a body into prose and the insides of verbatim blocks (second item true)."""
+    parts: List[Tuple[str, bool]] = []
+    start = 0
+    while True:
+        a = body.find(r"\begin{verbatim}", start)
+        b = body.find(r"\end{verbatim}", a) if a >= 0 else -1
+        if b < 0:
+            return parts + [(body[start:], False)]
+        a += len(r"\begin{verbatim}")
+        parts += [(body[start:a], False), (body[a:b], True)]
+        start = b
 
 
 def _exact_tokens(text: str) -> List[str]:
@@ -1058,17 +1074,17 @@ def compile_openai_paper(
             eid = register_math_expr(nd.node_id, body, nd.math_mode, is_tikz=False)
             draft_tokens.append((True, eid))
         else:
-            last = 0
-            for s0, s1, expr_s, mode, is_tz in iter_math_spans_linear(body):
-                if s0 > last:
-                    for wt in _WORD_TOK_RE.findall(body[last:s0]):
-                        interner.add(wt)
-                        draft_tokens.append((False, wt))
-                eid = register_math_expr(nd.node_id, expr_s, mode, is_tikz=is_tz)
-                draft_tokens.append((True, eid))
-                last = s1
-            if last < len(body):
-                for wt in _WORD_TOK_RE.findall(body[last:]):
+            for part, is_verbatim in _split_verbatim(body):
+                last = 0
+                for s0, s1, expr_s, mode, is_tz in () if is_verbatim else iter_math_spans_linear(part):
+                    if s0 > last:
+                        for wt in _WORD_TOK_RE.findall(part[last:s0]):
+                            interner.add(wt)
+                            draft_tokens.append((False, wt))
+                    eid = register_math_expr(nd.node_id, expr_s, mode, is_tikz=is_tz)
+                    draft_tokens.append((True, eid))
+                    last = s1
+                for wt in _exact_tokens(part) if is_verbatim else _WORD_TOK_RE.findall(part[last:]):
                     interner.add(wt)
                     draft_tokens.append((False, wt))
 
