@@ -574,7 +574,7 @@ def _read_lean_modules(root: pathlib.Path, paths: Sequence[str], first_art_id: i
         for index, segment in enumerate(module.source.segments):
             if segment.name is not None and segment.name not in taken:  # a second one with the name gets no label
                 taken.add(segment.name)
-                labels[(module.name, index)] = tc.escape_exact_text(f"lean:{module.name}:{segment.name}")
+                labels[(module.name, index)] = f"lean:{module.name}:{segment.name}"
     uses = ls.resolve_uses(sources)
     for module, text in zip(modules, texts):
         cursor = 0
@@ -584,7 +584,7 @@ def _read_lean_modules(root: pathlib.Path, paths: Sequence[str], first_art_id: i
             module.parts.append(_LeanPart(
                 kind=segment.kind,
                 label=labels.get((module.name, index)),
-                title=tc.escape_exact_text(segment.title),
+                title=segment.title,
                 byte_start=cursor,
                 byte_end=cursor + size,
                 tokens=_exact_tokens(body),
@@ -660,8 +660,8 @@ def compile_openai_paper(
     for _, _, aname, _ in art_specs:
         tc.validate_artifact_name(aname)
         interner.add(aname)
-    if len({aname for _, _, aname, _ in art_specs}) != len(art_specs):
-        raise tc.TKFSecurityError("Two artifacts have the same name")
+    if len({aname.casefold() for _, _, aname, _ in art_specs}) != len(art_specs):  # one file on some systems
+        raise tc.TKFSecurityError("Two artifacts have the same name (upper and lower case are equal)")
 
     draft_nodes: List[_DraftNode] = []
 

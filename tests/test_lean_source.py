@@ -147,5 +147,131 @@ class TestResolve(unittest.TestCase):
                          {("a", "B", "b")})
 
 
+def edges(text: str) -> set:
+    """(user, used) pairs of one module."""
+    source = ls.parse_lean_source(text)
+    return {
+        (source.segments[i].name, source.segments[k].name)
+        for (_, i), targets in ls.resolve_uses({"M": source}).items() for _, k in targets
+    }
+
+
+def names(text: str) -> list:
+    return [s.name for s in ls.parse_lean_source(text).segments if s.name is not None]
+
+
+class TestLocalNames(unittest.TestCase):
+    """`def n` and `def g` are global. An edge to `n` is right only where no local name hides it."""
+
+    def _user(self, declaration: str, before: str = "") -> set:
+        return {used for user, used in edges(f"def n := 1\ndef g := 2\n{before}{declaration}\n") if user not in ("n", "g")}
+
+    def test_a_local_name_hides_a_global_one(self) -> None:
+        for declaration in (
+            "def f (n : Nat) := g n",
+            "def f (a n : Nat) := g n",
+            "def f {n} : Fin n := g",
+            "def f n := g n",
+            "def f [n : Foo] := g n",
+            "theorem t :\n    ∀ n, g n",
+            "theorem t : ∃ n : Nat, g n",
+            "def f := fun n => g n",
+            "def f := fun (a, n) => g n",
+            "def f := fun ⟨a, n⟩ ↦ g n",
+            "def f := {n : Nat | g n}",
+            "def f := {n | g n}",
+            "def f := let n := 3\n  g n",
+            "theorem t : g := by\n  intro a n\n  exact n",
+            "theorem t : g := by\n  obtain ⟨a, n⟩ := h\n  exact n",
+            "theorem t : g := by\n  rcases h with ⟨a, n⟩\n  exact n",
+            "theorem t : g := by\n  have n : p := q\n  exact n",
+            "def f : Nat → Nat\n  | 0 => g\n  | n + 1 => n",
+            "structure S where\n  n : Nat\n  h : g n",
+            "inductive T\n  | mk (n : Nat) (h : g n) : T",
+            "def f := h (n := g)",
+            "def f := { n := g }",
+            "def f := {\n  a := 1\n  n := g }",
+            "instance : S where\n  n := g",
+        ):
+            with self.subTest(declaration=declaration):
+                self.assertEqual(self._user(declaration), {"g"})
+
+    def test_a_global_name_keeps_its_edge(self) -> None:
+        for declaration in (
+            "def f := n",
+            "def f : Fin n := 0",
+            "theorem t : n := by\n  rfl",
+            "theorem t : (n : Int) = 1 := rfl",
+            "theorem t (h : ∀ i, n i) : p := q",
+            "theorem t : p := by\n  rw [(n h).symm, k]",
+            "theorem t : p := by\n  grind [intro n]",
+            "theorem t : p := by\n  suffices n = 1 by simp\n  rfl",
+            "theorem t : p := by\n  first\n  | exact n\n  | rfl",
+            "def f (a : Nat) [Foo n] := a",
+            "structure S extends n where\n  a : Nat",
+            "structure S where\n  a : Nat →\n    n",
+            "def f := { a := n }",
+            "def f := ∑ i ∈ s with p i, n := by",
+            "def f := ∑ i ∈ s with n i, i := by",
+            "theorem t : p := by\n  intro a\n  exact n",
+        ):
+            with self.subTest(declaration=declaration):
+                self.assertEqual(self._user(declaration), {"n"})
+
+    def test_variable_commands(self) -> None:
+        self.assertEqual(self._user("def f := g n", "variable (n : Nat)\n"), {"g"})
+        self.assertEqual(self._user("def f := g n", "variable (n : Nat) in\n"), {"g"})
+        self.assertEqual(self._user("def f := n", "section\nvariable (n : Nat)\nend\n"), {"n"})
+        self.assertEqual(self._user("def f := n", "variable [Foo n]\n"), {"n"})
+
+
+class TestLexicalTraps(unittest.TestCase):
+    def test_byte_order_mark(self) -> None:
+        self.assertEqual(names("\ufeffnamespace A\ndef f := 1\nend A\n"), ["A.f"])
+
+    def test_interpolated_string(self) -> None:
+        for text in ('s!"{ "\ndef hidden := 1\n" }"', 'm!"a {f "{" } \\{ {s!"{x}"}"', 's!"{\'"\'}"'):
+            with self.subTest(text=text):
+                self.assertEqual(names(f"def a := {text}\ndef b := 2\n"), ["a", "b"])
+
+    def test_cardinality_is_not_a_command(self) -> None:
+        for name in ("k₀", "card₀", "card'"):
+            with self.subTest(name=name):
+                self.assertEqual(edges(f"def {name} := 1\ntheorem t :\n#{name} = 1 := by\n  rfl\n"), {("t", name)})
+        self.assertEqual(len(ls.parse_lean_source("def a := 1\n#eval a\n#check a\n").segments), 2)
+
+    def test_root_name(self) -> None:
+        text = "namespace A\ndef _root_.B.f := 1\ndef g := B.f\ndef h := _root_.B.f\nend A\n"
+        self.assertEqual(names(text), ["B.f", "A.g", "A.h"])
+        self.assertEqual(edges(text), {("A.g", "B.f"), ("A.h", "B.f")})
+
+    def test_a_module_with_the_name_all(self) -> None:
+        self.assertEqual(ls.parse_lean_source("import all\nimport all B\n").imports, ("all", "B"))
+
+    def test_title_is_plain_text(self) -> None:
+        self.assertEqual(ls.parse_lean_source("/-! # The \\sum -/\n").segments[0].title, "The \\sum")
+
+
+class TestHostileSizes(unittest.TestCase):
+    def test_many_unknown_names_in_many_open_namespaces(self) -> None:
+        text = "".join(f"namespace N{i}\n" for i in range(64)) + "".join(f"open O{i}\n" for i in range(256))
+        source = ls.parse_lean_source(text + "".join(f"def d{i} := zz{i} yy{i} d{i - 1}\n" for i in range(20_000)))
+        started = time.perf_counter()
+        self.assertEqual(len(ls.resolve_uses({"M": source})), 19_999)
+        self.assertLess(time.perf_counter() - started, 5.0)
+
+    def test_time_grows_with_the_size(self) -> None:
+        for part in ("a b\n", "fun ( ", "| a\n", "a --\n", "a : = ", 's!"{', "section\nopen Q\ndef x := a.b.c.d\nend\n"):
+            with self.subTest(part=part):
+                started = time.perf_counter()
+                source = ls.parse_lean_source("def f := " + part * (600_000 // len(part)))
+                ls.resolve_uses({"M": source})
+                self.assertLess(time.perf_counter() - started, 6.0)  # about 1 s; minutes when it is quadratic
+
+    def test_long_namespace_does_not_multiply(self) -> None:
+        source = ls.parse_lean_source("namespace " + "a" * 200_000 + "\n" + "def x := 1\n" * 1_000)
+        self.assertLess(sum(len(s.name or "") + len(s.title) for s in source.segments), 1_000_000)
+
+
 if __name__ == "__main__":
     unittest.main()

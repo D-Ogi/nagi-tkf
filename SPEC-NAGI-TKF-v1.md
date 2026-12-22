@@ -297,7 +297,7 @@ The epistemic kernel does not read Lean, and a Lean text can contain `sorry` or 
 - a Lean node MUST NOT be the head of a hyperedge with `he_kind == 0` (`PROOF_BUNDLE`);
 - a Lean node MUST NOT be a member with the role `0` (`CLAIM`) or `1` (`PROOF`) in a hyperedge of any kind.
 
-Other edges, for example `REF_DEP` and `CONTAINS`, are permitted.
+Other edges, for example `REF_DEP` and `CONTAINS`, are permitted. A Lean node can be a member with the role `2` (`DEPENDS_ON`) of a `PROOF_BUNDLE`. This says only that the proof mentions it.
 
 ---
 

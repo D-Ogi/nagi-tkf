@@ -43,13 +43,13 @@
       "bytes": 1186112,
       "cert_count": 0,
       "embed_boot": true,
-      "file_sha256": "f2f868acebd250a1242d5b4c20d1151a8f335a24cd77a28caf7f6a90d4353885",
+      "file_sha256": "2ead323656258789fdf9a4574e094ca6ddd42b60115d82d8fc72cf6743606dfe",
       "kb_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       "kobj_count": 0,
       "opdf_count": 0,
       "path": "../examples/lean41.ntkf",
       "profile": "VERBATIM",
-      "root_merkle_sha256": "6ae26f3daf38685f43f49cb34e7a40d9780faf056fc17a96958425cb40f32deb",
+      "root_merkle_sha256": "40436cf8abd12b1b0ab8bf9ed377857a48cb7763bd20bcd8e4a336dfeddec232",
       "total_mdl_cost": 0
     }
   ],

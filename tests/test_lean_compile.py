@@ -100,7 +100,8 @@ class TestLeanCompile(unittest.TestCase):
     def test_refused_sources(self) -> None:
         (self.dir / "lean" / "Bad.lean").write_bytes(b"def a := \xff")
         (self.dir / "lean" / "Bidi.lean").write_bytes("def a := 1 -- \u202e".encode("utf-8"))
-        for paths in (("../README.lean",), ("Main.txt",), ("/Main.lean",), ("Main.lean", "Main.lean"), ("Bad.lean",), ("Bidi.lean",),
+        (self.dir / "lean" / "main.lean").write_bytes(MAIN.encode("utf-8"))
+        for paths in (("Main.lean", "main.lean"), ("../README.lean",), ("Main.txt",), ("/Main.lean",), ("Main.lean", "Main.lean"), ("Bad.lean",), ("Bidi.lean",),
                       ("Missing.lean",)):
             with self.subTest(paths=paths):
                 with self.assertRaises((tc.TKFSecurityError, OSError)):
